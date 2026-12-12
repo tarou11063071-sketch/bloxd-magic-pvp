@@ -478,19 +478,21 @@ Combat.heal = function (id, pts) {
  * Mobs: タイプ持ちダミー / CPUモブ（HPは仮想）
  * ------------------------------------------------------------------- */
 Mobs.spawn = function (o) {
-  /* o: { kind:'dummy'|'cpu', type, pos, label, hp, stats, reward, owner, tier } */
+  /* o: { kind:'dummy'|'cpu'|'boss', type, pos, label, hp, stats, reward, owner, ai, run, once }
+   *   ai = コロシアムCPUの攻撃設定 { rankMax, powMult, gapMs, range, boss } (無ければ攻撃しない) */
   var label = o.label || ((o.kind === 'cpu' ? 'CPU' : 'ダミー') + '[' + TYPE_BY_ID[o.type].name + ']');
   var hp = o.hp || CFG.BAL.MOB_HP;
   var id = A.spawnMob(o.kind, o.pos, label);
   var m = { id: id, kind: o.kind, type: o.type, hp: hp, max: hp, home: o.pos, stats: o.stats || null,
-            reward: o.reward || 0, owner: o.owner || null, tier: o.tier || null, once: !!o.once, atkAt: 0,
+            reward: o.reward || 0, owner: o.owner || null, ai: o.ai || null, run: o.run || null, once: !!o.once, role: o.role || null,
+            atkAt: U.now() + (o.ai ? U.irand(800, o.ai.gapMs) : 0),
             dead: !id, label: label, respawnAt: id ? 0 : U.now() + 3000, miss: 0, spec: o };
   if (id) Mobs.byId[id] = m;
   Mobs.list.push(m);
   return m;
 };
 
-/* 使い捨てモブ(CPU戦)の完全撤去 */
+/* 使い捨てモブ(コロシアムの敵)の完全撤去 */
 Mobs.drop = function (m) {
   if (m.id !== null && m.id !== undefined) { A.remove(m.id); delete Mobs.byId[m.id]; Status.clear(m.id); }
   m.id = null; m.dead = true; m.gone = true;
@@ -516,27 +518,32 @@ Mobs.die = function (m, src, mvName) {
   if (m.once) Mobs.drop(m);
 };
 
-/* CPUの攻撃: 自分のタイプの技を一定間隔で撃つ(近くのCPU戦参加者へ) */
+/* コロシアムCPUの攻撃: 自分のタイプの技(ウェーブが進むほど高ランク)を一定間隔で持ち主へ撃つ。ボスは2連発 */
 Mobs.attack = function (m, p) {
-  var t = U.now();
-  if (t < m.atkAt) return;
-  var T = m.tier ? CFG.MODE.CPU_TIERS[m.tier] : null;
-  if (!T) return;
-  var best = null, bd = CFG.MODE.CPU_RANGE;
+  var t = U.now(), ai = m.ai;
+  if (!ai || t < m.atkAt) return;
+  var best = null, bd = ai.range;
   for (var i = 0; i < Eng.snap.length; i++) {
     var e = Eng.snap[i];
-    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'cpu') continue;
+    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'colosseum') continue;
     if (m.owner && e.id !== m.owner) continue;
     var d = V.dist(e.center, p);
     if (d < bd) { bd = d; best = e; }
   }
   if (!best) return;
-  m.atkAt = t + T.gapMs;
-  var list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
-  var mv = list.length ? U.pick(list) : Moves.list[0];
-  var power = Math.min(mv.power, 90) * T.power;
-  Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
-  Combat.hit(m.id, best.id, mv, power, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
+  m.atkAt = t + ai.gapMs * U.rand(0.85, 1.15);
+  var lo = Math.max(0, ai.rankMax - 1);
+  var list = Moves.ofType(m.type).filter(function (x) {
+    var ri = RANK_ORDER.indexOf(x.rank);
+    return ri >= lo && ri <= ai.rankMax && x.cat !== 'support' && x.kind !== 'ohko';
+  });
+  if (!list.length) list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
+  var shots = ai.boss ? 2 : 1;
+  for (var k = 0; k < shots; k++) {
+    var mv = U.pick(list);
+    Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
+    Combat.hit(m.id, best.id, mv, mv.power * ai.powMult, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
+  }
 };
 
 Mobs.update = function () {
@@ -552,7 +559,7 @@ Mobs.update = function () {
       continue;
     }
     var p = A.pos(m.id);
-    if (p && m.tier && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
+    if (p && m.ai && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
     if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     if (!p) {
       m.miss++;

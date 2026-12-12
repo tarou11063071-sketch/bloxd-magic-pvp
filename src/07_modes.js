@@ -3,14 +3,15 @@
  *   3つのバトルモード
  *     ranked : ランクマッチ(1vs1)  参加→マッチング→カウントダウン→勝敗でポイント&コイン
  *     brawl  : 大乱闘(全員参加のフリーアリーナ)  キルでコイン(連続キルボーナス)
- *     cpu    : CPU戦(ソロ可)  タイプ持ちCPU(ザコ/強敵/ボス)を倒してコイン + 試し撃ち用ダミー
- *   P.mode = 'lobby' | 'ranked' | 'brawl' | 'cpu'
+ *     colosseum : コロシアム(ソロ可)  ウェーブ連戦 → 3ウェーブごとにボス。敵は進むほど強く、コインも増える。
+ *                 いつでも退出でき、稼いだコインと最高到達ウェーブはそのまま持ち帰れる。ダミーでの試し撃ちも兼ねる。
+ *   P.mode = 'lobby' | 'ranked' | 'brawl' | 'colosseum'   (colosseum で P.col があれば連戦中、無ければ練習場)
  *   PvPダメージが通るのは「大乱闘の参加者同士」と「ランクマッチの対戦相手同士(開始後)」だけ。
  * ===================================================================== */
 
-var Mode = { queue: [], matches: [], tickN: 0 };
+var Mode = { queue: [], matches: [], tickN: 0, venueAt: 0 };
 
-Mode.NAMES = { lobby: 'ロビー', ranked: 'ランクマッチ', brawl: '大乱闘', cpu: 'CPU戦' };
+Mode.NAMES = { lobby: 'ロビー', ranked: 'ランクマッチ', brawl: '大乱闘', colosseum: 'コロシアム' };
 
 /* ---------------------------------------------------------------------
  * 判定
@@ -65,7 +66,7 @@ Mode.leave = function (P) {
   P.queued = false;
   if (P.match && P.match.state !== 'done') Mode.endMatch(P.match, P.match.a === P.id ? P.match.b : P.match.a, false, true);
   P.match = null;
-  Mode.dropCpu(P);
+  Colo.end(P);
   P.streak = 0;
 };
 
@@ -103,49 +104,142 @@ Mode.joinBrawl = function (P) {
 };
 
 /* ---------------------------------------------------------------------
- * CPU戦
+ * コロシアム: ウェーブ連戦 → ボス戦
+ *   P.col = { wave, state:'prep'|'fight', nextAt, mobs:[], earned, spawnFail }
  * ------------------------------------------------------------------- */
-Mode.dropCpu = function (P) {
-  if (P.cpuMob) { Mobs.drop(P.cpuMob); P.cpuMob = null; }
+var Colo = {};
+
+Colo.isBoss = function (w) { return w % CFG.COLOSSEUM.BOSS_EVERY === 0; };
+
+/* ウェーブ n の敵が使う技ランクの上限(0=C .. 4=SS)。ボス戦は一段上 */
+Colo.rankMax = function (w, boss) {
+  return U.clamp(Math.floor((w - 1) / 3) + (boss ? 1 : 0), 0, RANK_ORDER.length - 1);
 };
 
-/* tier: easy|mid|boss  typeId: タイプID or 'random' */
-Mode.startCpu = function (P, tierKey, typeId) {
-  var T = CFG.MODE.CPU_TIERS[tierKey];
-  if (!T) return false;
+/* ウェーブ n の編成: [{ role:'grunt'|'elite'|'boss', hpMul, atkMul }]  (種類を変えて飽きさせない) */
+Colo.compose = function (w) {
+  var C = CFG.COLOSSEUM, out = [], i;
+  var base = U.clamp(2 + Math.floor((w - 1) / 2), 2, 5);
+  var add = function (role, n, hpMul, atkMul) { for (var k = 0; k < n; k++) out.push({ role: role, hpMul: hpMul, atkMul: atkMul }); };
+  if (Colo.isBoss(w)) {
+    out.push({ role: 'boss', hpMul: 1, atkMul: 1 });
+    add('grunt', U.clamp(Math.floor(w / C.BOSS_EVERY) - 1, 0, 3), 0.8, 1);          // 取り巻き(ウェーブが進むほど増える)
+    return { pattern: 'boss', list: out.slice(0, C.MAX_MOBS) };
+  }
+  var pats = ['swarm', 'duo', 'mixed', 'elite'];
+  var pat = w === 1 ? 'swarm' : pats[(w + U.irand(0, 3)) % pats.length];
+  if (pat === 'swarm') add('grunt', base + 1, 0.6, 0.9);                                   // 小物の群れ
+  else if (pat === 'duo') add('elite', 2, 1.4, 1.15);                                      // 精鋭2体
+  else if (pat === 'mixed') { add('grunt', base - 1, 0.9, 1); add('elite', 1, 1.5, 1.2); } // 混成
+  else { add('elite', 1, 2.2, 1.3); add('grunt', base - 1, 0.8, 1); }                      // 精鋭1+お供
+  return { pattern: pat, list: out.slice(0, C.MAX_MOBS) };
+};
+
+Colo.PAT_NAME = { swarm: '群れ', duo: '精鋭ペア', mixed: '混成部隊', elite: '精鋭+お供', boss: 'ボス戦' };
+
+Colo.spec = function (w, e) {
+  var C = CFG.COLOSSEUM, boss = e.role === 'boss', n = w - 1;
+  var hp = boss ? C.BOSS_HP * (1 + C.BOSS_HP_PER_WAVE * n) : (e.role === 'elite' ? C.ELITE_HP : C.GRUNT_HP) * (1 + C.HP_PER_WAVE * n) * e.hpMul;
+  var atk = (C.ATK_BASE + C.ATK_PER_WAVE * w) * e.atkMul * (boss ? 1.15 : 1);
+  var def = (C.DEF_BASE + C.DEF_PER_WAVE * w) * (boss ? 1.2 : 1);
+  var reward = boss ? 150 + 50 * w : (e.role === 'elite' ? 35 + 9 * w : 20 + 6 * w);
+  var gap = boss ? Math.max(1100, 2100 - 60 * w) : Math.max(1500, 3500 - 90 * w);
+  return {
+    hp: Math.round(hp), reward: Math.round(reward),
+    stats: { hp: 100, atk: atk, spa: atk, mag: atk, def: def, spd: 100 },
+    ai: { rankMax: Colo.rankMax(w, boss), powMult: Math.min(1.5, 0.6 + 0.03 * w) * (boss ? 1.1 : 1), gapMs: gap, range: C.ATK_RANGE, boss: boss }
+  };
+};
+
+/* 練習場(ダミー)へ。連戦は始めない */
+Mode.toPractice = function (P) {
+  if (P.mode !== 'colosseum') { Mode.leave(P); Game.toArena(P.id); }
+  else Colo.end(P);
+  UI.render(P);
+};
+
+/* コロシアム開始(ウェーブ1から)。すでに連戦中なら false */
+Mode.startColosseum = function (P) {
   if (P.queued || P.mode === 'ranked') { A.fly(P.id, 'ランクマッチ中/待機中は挑戦できません', '#ff9a9a', 1200); return false; }
-  if (!TYPE_BY_ID[typeId]) typeId = U.pick(TYPE_IDS);
-  if (P.mode !== 'cpu') { Mode.leave(P); Game.toArena(P.id); }
-  Mode.dropCpu(P);
-  var Ar = CFG.ARENA, a = U.rand(0, Math.PI * 2);
-  var pos = [Ar.x + 0.5 + Math.cos(a) * 6, Ar.y + 1, Ar.z + 0.5 + Math.sin(a) * 6];
-  var stats = { hp: 100, atk: T.atk, spa: T.atk, mag: T.atk, def: T.def, spd: 100 };
-  var tn = TYPE_BY_ID[typeId];
-  var m = Mobs.spawn({ kind: tierKey === 'boss' ? 'boss' : 'cpu', type: typeId, pos: pos, hp: T.hp, stats: stats, reward: T.reward,
-                       owner: P.id, tier: tierKey, once: true, label: (tierKey === 'boss' ? '【BOSS】' : 'CPU') + tn.name + ' ' + T.name });
-  if (!m.id) { A.fly(P.id, 'CPUを出現できませんでした(もう一度)', '#ff9a9a', 1200); Mobs.drop(m); return false; }
-  P.cpuMob = m;
+  if (P.col) { A.fly(P.id, 'すでにコロシアム挑戦中(退出: ロビーへ戻る)', '#aaaaaa', 900); return false; }
+  if (P.mode !== 'colosseum') { Mode.leave(P); Game.toArena(P.id); }
+  var Ar = CFG.ARENA;
   Mode.fresh(P);
   A.setPos(P.id, [Ar.x - 6 + 0.5, Ar.y + 1, Ar.z + 0.5]);
-  Mode.protect(P.id, 1500);
-  A.fly(P.id, 'CPU戦: ' + m.label + ' (' + tn.name + 'タイプ)', tn.color, 1500);
-  A.msg(P.id, '[CPU戦] ' + m.label + '  HP' + T.hp + ' / 撃破で +' + T.reward + 'コイン。タイプ相性を狙おう（' + tn.name + 'は ' +
-    TYPES.filter(function (x) { return Chart.mult(x.id, typeId) > 1; }).map(function (x) { return x.name; }).join('・') + ' が弱点）', tn.color);
+  A.stop(P.id);
+  Mode.protect(P.id, 2500);
+  P.col = { wave: 1, state: 'prep', nextAt: U.now() + 2500, mobs: [], earned: 0, spawnFail: 0 };
+  A.fly(P.id, 'コロシアム開始！', '#ffcc88', 1400);
+  A.msg(P.id, '[コロシアム] ウェーブ連戦。' + CFG.COLOSSEUM.BOSS_EVERY + 'ウェーブごとにボス。進むほど敵が強くなりコインも増える。' +
+    'いつでも退出OK(稼いだコインと最高W' + P.bestWave + 'はそのまま持ち帰れる): ホットバー7番 / !exit', '#ffcc88');
   return true;
 };
 
+Colo.spawnWave = function (P) {
+  var c = P.col, w = c.wave, comp = Colo.compose(w), Ar = CFG.ARENA, made = [], i;
+  for (i = 0; i < comp.list.length; i++) {
+    var e = comp.list[i], sp = Colo.spec(w, e), ty = TYPE_BY_ID[U.pick(TYPE_IDS)];
+    var ang = U.rand(0, Math.PI * 2), rr = e.role === 'boss' ? 7 : U.rand(6, 10);
+    var role = e.role === 'boss' ? '【BOSS】' : (e.role === 'elite' ? '精鋭' : '');
+    var m = Mobs.spawn({
+      kind: e.role === 'boss' ? 'boss' : 'cpu', type: ty.id, owner: P.id, once: true, run: c, role: e.role,
+      pos: [Ar.x + 0.5 + Math.cos(ang) * rr, Ar.y + 1, Ar.z + 0.5 + Math.sin(ang) * rr],
+      hp: sp.hp, stats: sp.stats, reward: sp.reward, ai: sp.ai, label: 'W' + w + ' ' + role + ty.name
+    });
+    if (m.id) made.push(m); else Mobs.drop(m);
+  }
+  c.mobs = made;
+  if (!made.length) { c.spawnFail++; c.nextAt = U.now() + 3000; return; }
+  c.spawnFail = 0; c.state = 'fight';
+  if (w > P.bestWave) { P.bestWave = w; Store.touch(P); }
+  var boss = Colo.isBoss(w);
+  A.fly(P.id, boss ? 'WAVE ' + w + '  BOSS出現！' : 'WAVE ' + w + '  ' + Colo.PAT_NAME[comp.pattern], boss ? '#ff6060' : '#ffe070', 1600);
+  A.msg(P.id, '[コロシアム] WAVE ' + w + (boss ? ' ★ボス戦' : '') + ' (' + Colo.PAT_NAME[comp.pattern] + ') 敵' + made.length + '体: ' +
+    made.map(function (m) { return TYPE_BY_ID[m.type].name; }).join('・') + ' / 最高到達 W' + P.bestWave, boss ? '#ff9090' : '#ffcc88');
+};
+
+Colo.update = function (P) {
+  var c = P.col, t = U.now();
+  if (!c) return;
+  if (c.state === 'prep') {
+    if (t < c.nextAt) return;
+    if (c.spawnFail >= 3) { A.msg(P.id, '[コロシアム] 敵を出現できません。退出します', '#ff9a9a'); Game.toLobby(P.id); return; }
+    Colo.spawnWave(P);
+    return;
+  }
+  var alive = 0;
+  for (var i = 0; i < c.mobs.length; i++) if (!c.mobs[i].gone && !c.mobs[i].dead) alive++;
+  if (alive > 0) return;
+  /* ウェーブクリア */
+  var w = c.wave, boss = Colo.isBoss(w), bonus = 25 + 8 * w + (boss ? 100 : 0);
+  Eco.add(P, bonus); c.earned += bonus;
+  A.fly(P.id, 'WAVE ' + w + ' クリア！ +' + bonus + 'コイン', '#ffe070', 1500);
+  A.msg(P.id, '[コロシアム] WAVE ' + w + ' クリア！ ボーナス +' + bonus + ' / 今回の獲得 ' + c.earned + 'コイン(所持 ' + Eco.fmt(P.coins) + ')。次は WAVE ' + (w + 1) +
+    (Colo.isBoss(w + 1) ? ' ★ボス戦' : '') + '。退出するなら 7番/!exit', '#ffe070');
+  var mx = A.maxHealth(P.id);
+  A.hpChange(P.id, mx * CFG.COLOSSEUM.HEAL_ON_CLEAR, P.id);
+  c.wave = w + 1; c.state = 'prep'; c.nextAt = t + CFG.COLOSSEUM.PREP_MS; c.mobs = [];
+};
+
+/* 連戦を終える(退出/死亡/モード変更/離脱の全経路で呼ばれる)。獲得コインは既に加算済みなのでそのまま残る */
+Colo.end = function (P) {
+  var c = P.col;
+  if (!c) return;
+  for (var i = 0; i < c.mobs.length; i++) Mobs.drop(c.mobs[i]);
+  P.col = null;
+  Store.touch(P);
+  A.msg(P.id, '[コロシアム] 終了  到達 WAVE ' + c.wave + ' / 最高到達 W' + P.bestWave + ' / 今回の獲得 ' + c.earned + 'コイン → 所持 ' + Eco.fmt(P.coins) + '（すべて持ち帰り）', '#ffcc88');
+};
+
+/* モブ撃破: 報酬は倒した本人へ */
 Mode.onMobDie = function (m, src) {
   var P = src ? Players[src] : null;
-  if (!P) { if (m.owner && Players[m.owner]) Players[m.owner].cpuMob = null; return; }
-  var owner = m.owner ? Players[m.owner] : null;
-  if (owner && owner.cpuMob === m) owner.cpuMob = null;
-  if (m.reward > 0) {
-    Eco.add(P, m.reward);
-    P.cpuWins++;
-    A.msg(P.id, '[CPU戦] ' + m.label + ' を撃破！ +' + m.reward + 'コイン (所持 ' + Eco.fmt(P.coins) + ')', '#ffe070');
-    A.fly(P.id, '+' + m.reward + ' コイン', '#ffe070', 1200);
-    A.msg(P.id, 'もう一度挑戦: Bキー → バトル → CPU戦 / !cpu', '#cfe8ff');
-  }
+  if (!P || m.reward <= 0) return;
+  Eco.add(P, m.reward);
+  P.cpuWins++;
+  if (P.col && m.run === P.col) P.col.earned += m.reward;
+  A.msg(P.id, '[コロシアム] ' + m.label + ' を撃破！ +' + m.reward + 'コイン (所持 ' + Eco.fmt(P.coins) + ')', '#ffe070');
+  A.fly(P.id, '+' + m.reward + ' コイン', '#ffe070', 900);
 };
 
 /* ---------------------------------------------------------------------
@@ -158,7 +252,7 @@ Mode.enterQueue = function (P) {
   P.queuedAt = U.now();
   Mode.queue.push(P.id);
   A.fly(P.id, 'ランクマッチ: 対戦相手を探しています…', '#9fd0ff', 1400);
-  A.msg(P.id, '[ランクマッチ] 待機中(' + Rank.label(P.pts) + ')。ロビーで待てます。一人なら CPU戦 で練習/コイン稼ぎ！ 取り消し: !cancel', '#9fd0ff');
+  A.msg(P.id, '[ランクマッチ] 待機中(' + Rank.label(P.pts) + ')。ロビーで待てます。一人ならコロシアムでコイン稼ぎ！ 取り消し: !cancel', '#9fd0ff');
   return true;
 };
 
@@ -167,6 +261,7 @@ Mode.cancelQueue = function (P) {
   var qi = Mode.queue.indexOf(P.id);
   if (qi >= 0) Mode.queue.splice(qi, 1);
   P.queued = false;
+  if (!Game.inLobby(P.id)) Game.toLobby(P.id);       // コードブロックで会場に入って待っていた場合はロビーへ戻す
   A.fly(P.id, 'マッチングを取り消した', '#aaaaaa', 800);
   return true;
 };
@@ -180,7 +275,7 @@ Mode.makeMatch = function (a, b) {
     P.queued = false;
     var qi = Mode.queue.indexOf(id);
     if (qi >= 0) Mode.queue.splice(qi, 1);
-    Mode.dropCpu(P);
+    Colo.end(P);
     P.mode = 'ranked';
     P.match = m;
     P.lockUntil = m.until;
@@ -297,6 +392,41 @@ Mode.update = function () {
   /* 持ち主が居なくなった/モードを抜けたCPUを片付ける */
   for (var i = Mobs.list.length - 1; i >= 0; i--) {
     var m = Mobs.list[i];
-    if (m.once && (!m.owner || !Players[m.owner] || Players[m.owner].mode !== 'cpu' || Players[m.owner].cpuMob !== m)) Mobs.drop(m);
+    if (m.once && (!m.owner || !Players[m.owner] || Players[m.owner].mode !== 'colosseum' || Players[m.owner].col !== m.run)) Mobs.drop(m);
+  }
+  for (var id in Players) if (Players[id].col) safe(function () { Colo.update(Players[id]); }, null, 'colo');
+  if (U.now() - Mode.venueAt >= CFG.VENUE.DETECT_MS) { Mode.venueAt = U.now(); safe(Mode.venueWatch, null, 'venue'); }
+};
+
+/* ---------------------------------------------------------------------
+ * 会場の自動検知(コードブロック連携)
+ *   ロビーのコードブロックで 会場の座標(CFG.VENUE のコメント参照)へテレポートしてきた「ロビー状態」のプレイヤーを
+ *   検知して、その会場のモードを即開始する。
+ * ------------------------------------------------------------------- */
+Mode.venues = function () {
+  var Ar = CFG.ARENA, B = CFG.MODE.BRAWL, R = CFG.MODE.RANKED;
+  return [
+    { id: 'colosseum', c: [Ar.x, Ar.y + 1, Ar.z], start: function (P) { return Mode.startColosseum(P); } },
+    { id: 'brawl',     c: [B.x, B.y + 1, B.z],    start: function (P) { return Mode.joinBrawl(P); } },
+    { id: 'ranked',    c: [R.x, R.y + 1, R.z],    start: function (P) { return Mode.enterQueue(P); } }
+  ];
+};
+
+Mode.venueWatch = function () {
+  var vs = Mode.venues(), t = U.now(), R = CFG.VENUE.R;
+  for (var id in Players) {
+    var P = Players[id];
+    if (P.mode !== 'lobby' || P.queued || P.dead || t < (P.venueCool || 0)) continue;
+    var p = A.pos(id);
+    if (!p) continue;
+    for (var i = 0; i < vs.length; i++) {
+      var v = vs[i];
+      if (V.dist2(p, v.c) <= R && Math.abs(p[1] - v.c[1]) <= 6) {
+        P.venueCool = t + 3000;
+        A.fly(id, Mode.NAMES[v.id] + 'へ入場', '#ffe070', 800);
+        v.start(P);
+        break;
+      }
+    }
   }
 };

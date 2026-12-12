@@ -64,7 +64,7 @@ var CFG = {
 
   /* ---- バトルモード ---- */
   MODE: {
-    /* 大乱闘アリーナ / ランクマッチアリーナ。CPU戦は ARENA(試し撃ち兼用) を使う */
+    /* 大乱闘アリーナ / ランクマッチアリーナ。コロシアムは ARENA(試し撃ち兼用) を使う */
     BRAWL:  { x: 140, y: 150, z: 0, r: 22 },
     RANKED: { x: 220, y: 150, z: 0, r: 13 },
     BRAWL_KILL_COIN: 60,
@@ -73,14 +73,32 @@ var CFG = {
     RANKED_LOSE: { pts: -18, coin: 40 },
     RANKED_DRAW: { pts: 0, coin: 80 },
     RANKED_COUNTDOWN_MS: 4000,
-    RANKED_MAX_MS: 120000,
-    CPU_TIERS: {
-      easy: { name: 'ザコ',   hp: 260,  atk: 70,  def: 80,  power: 0.6, gapMs: 3200, reward: 40,  label: 'Lv1' },
-      mid:  { name: '強敵',   hp: 520,  atk: 110, def: 110, power: 0.85, gapMs: 2600, reward: 110, label: 'Lv2' },
-      boss: { name: 'ボス',   hp: 1500, atk: 150, def: 160, power: 1.1, gapMs: 1800, reward: 350, label: 'BOSS' }
-    },
-    CPU_RANGE: 15
+    RANKED_MAX_MS: 120000
   },
+
+  /* ---- コロシアム(ウェーブ連戦 → 3ウェーブごとにボス) ----
+   *  ウェーブ n: HP・攻撃力・防御・使用技のランク・獲得コインが上がり続ける。いつでも退出可(稼いだコインと最高ウェーブは保持) */
+  COLOSSEUM: {
+    BOSS_EVERY: 3,             // このウェーブごとにボス戦
+    PREP_MS: 4000,             // ウェーブ間の準備時間
+    MAX_MOBS: 6,               // 1ウェーブ同時出現数の上限(Bloxdのモブ負荷対策)
+    GRUNT_HP: 200, ELITE_HP: 300, BOSS_HP: 1100,
+    HP_PER_WAVE: 0.25,         // ウェーブごとのHP増加率(ボスは BOSS_HP_PER_WAVE)
+    BOSS_HP_PER_WAVE: 0.22,
+    ATK_BASE: 70, ATK_PER_WAVE: 8,
+    DEF_BASE: 70, DEF_PER_WAVE: 6,
+    HEAL_ON_CLEAR: 0.35,       // ウェーブクリア時の回復割合(最大HP比)
+    ATK_RANGE: 15
+  },
+
+  /* ---- 会場座標とコードブロック連携 ----
+   *  ロビーに置いたコードブロックの「テレポート先」を、下の座標にすると、その会場のモードが自動で始まる。
+   *  (プレイヤーがロビー状態のまま この座標の半径 R ブロック内に現れたら自動検知して開始)
+   *    コロシアム  : x=64  y=151 z=0     (練習場ダミー / ウェーブ連戦 の会場。ARENA中心)
+   *    大乱闘      : x=140 y=151 z=0     (BRAWL中心)
+   *    ランクマッチ: x=220 y=151 z=0     (RANKED中心。マッチング待機になり、相手が見つかると会場内の開始位置へ)
+   *  座標を変える時は ARENA / MODE.BRAWL / MODE.RANKED を直せば、ここの値は自動で追従する。 */
+  VENUE: { R: 4, DETECT_MS: 250 },
 
   /* ---- データ保存 ---- */
   SAVE: {
@@ -1448,19 +1466,21 @@ Combat.heal = function (id, pts) {
  * Mobs: タイプ持ちダミー / CPUモブ（HPは仮想）
  * ------------------------------------------------------------------- */
 Mobs.spawn = function (o) {
-  /* o: { kind:'dummy'|'cpu', type, pos, label, hp, stats, reward, owner, tier } */
+  /* o: { kind:'dummy'|'cpu'|'boss', type, pos, label, hp, stats, reward, owner, ai, run, once }
+   *   ai = コロシアムCPUの攻撃設定 { rankMax, powMult, gapMs, range, boss } (無ければ攻撃しない) */
   var label = o.label || ((o.kind === 'cpu' ? 'CPU' : 'ダミー') + '[' + TYPE_BY_ID[o.type].name + ']');
   var hp = o.hp || CFG.BAL.MOB_HP;
   var id = A.spawnMob(o.kind, o.pos, label);
   var m = { id: id, kind: o.kind, type: o.type, hp: hp, max: hp, home: o.pos, stats: o.stats || null,
-            reward: o.reward || 0, owner: o.owner || null, tier: o.tier || null, once: !!o.once, atkAt: 0,
+            reward: o.reward || 0, owner: o.owner || null, ai: o.ai || null, run: o.run || null, once: !!o.once, role: o.role || null,
+            atkAt: U.now() + (o.ai ? U.irand(800, o.ai.gapMs) : 0),
             dead: !id, label: label, respawnAt: id ? 0 : U.now() + 3000, miss: 0, spec: o };
   if (id) Mobs.byId[id] = m;
   Mobs.list.push(m);
   return m;
 };
 
-/* 使い捨てモブ(CPU戦)の完全撤去 */
+/* 使い捨てモブ(コロシアムの敵)の完全撤去 */
 Mobs.drop = function (m) {
   if (m.id !== null && m.id !== undefined) { A.remove(m.id); delete Mobs.byId[m.id]; Status.clear(m.id); }
   m.id = null; m.dead = true; m.gone = true;
@@ -1486,27 +1506,32 @@ Mobs.die = function (m, src, mvName) {
   if (m.once) Mobs.drop(m);
 };
 
-/* CPUの攻撃: 自分のタイプの技を一定間隔で撃つ(近くのCPU戦参加者へ) */
+/* コロシアムCPUの攻撃: 自分のタイプの技(ウェーブが進むほど高ランク)を一定間隔で持ち主へ撃つ。ボスは2連発 */
 Mobs.attack = function (m, p) {
-  var t = U.now();
-  if (t < m.atkAt) return;
-  var T = m.tier ? CFG.MODE.CPU_TIERS[m.tier] : null;
-  if (!T) return;
-  var best = null, bd = CFG.MODE.CPU_RANGE;
+  var t = U.now(), ai = m.ai;
+  if (!ai || t < m.atkAt) return;
+  var best = null, bd = ai.range;
   for (var i = 0; i < Eng.snap.length; i++) {
     var e = Eng.snap[i];
-    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'cpu') continue;
+    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'colosseum') continue;
     if (m.owner && e.id !== m.owner) continue;
     var d = V.dist(e.center, p);
     if (d < bd) { bd = d; best = e; }
   }
   if (!best) return;
-  m.atkAt = t + T.gapMs;
-  var list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
-  var mv = list.length ? U.pick(list) : Moves.list[0];
-  var power = Math.min(mv.power, 90) * T.power;
-  Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
-  Combat.hit(m.id, best.id, mv, power, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
+  m.atkAt = t + ai.gapMs * U.rand(0.85, 1.15);
+  var lo = Math.max(0, ai.rankMax - 1);
+  var list = Moves.ofType(m.type).filter(function (x) {
+    var ri = RANK_ORDER.indexOf(x.rank);
+    return ri >= lo && ri <= ai.rankMax && x.cat !== 'support' && x.kind !== 'ohko';
+  });
+  if (!list.length) list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
+  var shots = ai.boss ? 2 : 1;
+  for (var k = 0; k < shots; k++) {
+    var mv = U.pick(list);
+    Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
+    Combat.hit(m.id, best.id, mv, mv.power * ai.powMult, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
+  }
 };
 
 Mobs.update = function () {
@@ -1522,7 +1547,7 @@ Mobs.update = function () {
       continue;
     }
     var p = A.pos(m.id);
-    if (p && m.tier && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
+    if (p && m.ai && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
     if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     if (!p) {
       m.miss++;
@@ -2210,162 +2235,21 @@ Eng.purge = function (id) {
 // ======================== 05_moves_init.js ========================
 /* =====================================================================
  * 特殊・魔法PvP  05_moves_init.js
- *   初期所持技: 10タイプ × 5技(物理2/特殊1/攻撃魔法1/補助魔法1) = 50技
- *   + テスト用 SS 2技(ぜったいれいど / ラグナロク・メテオ)
+ *   技データの入口。実データは src/moves/01_normal.js 〜 10_ghost.js (10タイプ × 50技 = 500技)。
+ *   各タイプ: 物理20 / 特殊20 / 魔法10(攻撃魔法 or 補助魔法)。ランクは C/B/A/S/SS。
  *
- * 技の追加方法(500技へ拡張する時もこの形式のまま行を足すだけ):
- *   defineMove({ id, name, type, cat, rank, kind, power, range, ct, ...挙動パラメータ, desc })
- *   - id   : 一意(タイプ略称_名前 など)
+ * 技の追加方法(形式はそのまま、タイプ別ファイルの末尾に1行足す):
+ *   M({ id, name, type, cat, rank, kind, power, range, ct, ...挙動パラメータ, desc })
+ *   - id   : 一意(タイプ3文字_通し番号 例 fir_07)
  *   - cat  : phys(物理) | spec(特殊) | atkMagic(攻撃魔法) | support(補助魔法)
  *   - rank : C(3-5s) B(6-10s) A(11-18s) S(20-30s) SS(35-50s)  ← CT/威力がランク範囲外だと登録エラー
- *   - kind : 04_move_engine.js の Kinds.*（挙動型）
- *   - range: 射程/範囲(blocks)。近接=届く距離 / スラム=衝撃波半径 / 弾=射程
+ *   - kind : 04_move_engine.js の Kinds.*（挙動型）。パラメータは CLAUDE.md の表を参照
+ *   - range: 射程/範囲(blocks)
  *   魔法名は効果がポケモン技と同じでも必ず魔法らしい名前にすること。
+ *   ※セーブデータは Moves.list の並び(インデックス)で技を覚えるため、既存技の順番を変えないこと。
  * ===================================================================== */
 
 var M = defineMove;
-
-/* ------------------------------ ノーマル ------------------------------ */
-M({ id: 'n_dash',   name: '疾風ストライク',   type: 'normal', cat: 'phys',     rank: 'C', kind: 'dashSlash', power: 45,  range: 5,   ct: 4,  dash: 13, kb: 7,
-    desc: '一気に踏み込んで斬り抜ける' });
-M({ id: 'n_combo',  name: 'ラッシュブレイド', type: 'normal', cat: 'phys',     rank: 'B', kind: 'combo',     power: 70,  range: 3.5, ct: 8,  hits: 4, gap: 0.2, kb: 8,
-    desc: '踏み込みながら4連斬り' });
-M({ id: 'n_beam',   name: 'ノヴァビーム',     type: 'normal', cat: 'spec',     rank: 'B', kind: 'beam',      power: 80,  range: 22,  ct: 9,  width: 1.4, windup: 0.25, kb: 5,
-    desc: '直線上を貫く光線' });
-M({ id: 'n_homing', name: 'ミラージュオーブ', type: 'normal', cat: 'atkMagic', rank: 'C', kind: 'homing',    power: 50,  range: 25,  ct: 5,  n: 2, speed: 14,
-    desc: '敵を追う魔力球を2発' });
-M({ id: 'n_buff',   name: 'ブレイブハート',   type: 'normal', cat: 'support',  rank: 'B', kind: 'buff',      power: 60,  range: 0,   ct: 10, dur: 10, buffs: { atk: 1.3, spa: 1.3, spd: 1.2 },
-    desc: '攻撃・特攻・素早さが一時的に上がる' });
-
-/* ------------------------------- ほのお ------------------------------- */
-M({ id: 'f_dash',    name: '烈火突進',           type: 'fire', cat: 'phys',     rank: 'B', kind: 'dashSlash', power: 75,  range: 6,  ct: 8,  dash: 15, kb: 8,
-    desc: '炎をまとった突進斬り' });
-M({ id: 'f_slam',    name: '爆炎ダイブ',         type: 'fire', cat: 'phys',     rank: 'A', kind: 'slam',      power: 115, range: 6,  ct: 14, jump: 14, kb: 10,
-    desc: '跳び上がって地面へ叩きつけ爆炎の衝撃波' });
-M({ id: 'f_barrage', name: '火の粉連弾',         type: 'fire', cat: 'spec',     rank: 'C', kind: 'barrage',   power: 50,  range: 18, ct: 4,  shots: 5, gap: 0.12, speed: 22,
-    desc: '火の玉を5連射' });
-M({ id: 'f_sky',     name: 'メテオ・フレア',     type: 'fire', cat: 'atkMagic', rank: 'A', kind: 'skyfall',   power: 110, range: 28, ct: 16, radius: 4, delay: 0.9,
-    desc: '狙った地点へ炎の隕石を落とす' });
-M({ id: 'f_buff',    name: 'ブレイズエンチャント', type: 'fire', cat: 'support', rank: 'B', kind: 'buff',      power: 60,  range: 0,  ct: 10, dur: 9, buffs: { atk: 1.35, spa: 1.35 },
-    desc: '武器に炎を宿し攻撃・特攻UP' });
-
-/* -------------------------------- みず -------------------------------- */
-M({ id: 'w_dash',  name: '水流ランス',               type: 'water', cat: 'phys',     rank: 'C', kind: 'dashSlash', power: 42,  range: 5,   ct: 4,  dash: 13, kb: 7,
-    desc: '水流に乗った突き' });
-M({ id: 'w_combo', name: '潮騒の連撃',               type: 'water', cat: 'phys',     rank: 'B', kind: 'combo',     power: 66,  range: 3.5, ct: 7,  hits: 3, gap: 0.22, kb: 8,
-    desc: '波のように3連撃' });
-M({ id: 'w_beam',  name: 'ハイドロカノン',           type: 'water', cat: 'spec',     rank: 'A', kind: 'beam',      power: 100, range: 20,  ct: 13, width: 1.7, windup: 0.35, kb: 8,
-    desc: '高圧水流を一直線に発射' });
-M({ id: 'w_zone',  name: 'アクアバブルフィールド',   type: 'water', cat: 'atkMagic', rank: 'B', kind: 'zone',      power: 60,  range: 18,  ct: 9,  radius: 3.5, dur: 5, tick: 0.5,
-    desc: '泡の陣を設置し、中の敵を継続ダメージ' });
-M({ id: 'w_heal',  name: 'ミストヒール',             type: 'water', cat: 'support',  rank: 'B', kind: 'healZone',  power: 70,  range: 3.5, ct: 8,  radius: 3.5, dur: 5, tick: 0.6,
-    desc: '癒やしの霧のエリアを作り、中に居る間HP回復' });
-
-/* -------------------------------- くさ -------------------------------- */
-M({ id: 'g_combo', name: 'ツタ乱舞',         type: 'grass', cat: 'phys',     rank: 'C', kind: 'combo',    power: 48,  range: 4,  ct: 5,  hits: 3, gap: 0.2, kb: 6,
-    desc: 'ツタで3連打' });
-M({ id: 'g_slam',  name: '大樹の叩きつけ',   type: 'grass', cat: 'phys',     rank: 'B', kind: 'slam',     power: 80,  range: 5,  ct: 10, jump: 13, kb: 9,
-    desc: '大樹のような一撃を叩きつける' });
-M({ id: 'g_bolt',  name: 'リーフカッター',   type: 'grass', cat: 'spec',     rank: 'C', kind: 'bolt',     power: 45,  range: 22, ct: 3,  speed: 24,
-    desc: '鋭い葉を高速で飛ばす' });
-M({ id: 'g_zone',  name: 'ソーンテリトリー', type: 'grass', cat: 'atkMagic', rank: 'A', kind: 'zone',     power: 100, range: 18, ct: 15, radius: 4, dur: 6, tick: 0.5,
-    desc: '茨の領域を展開し敵を継続ダメージ' });
-M({ id: 'g_heal',  name: '生命の泉',         type: 'grass', cat: 'support',  rank: 'A', kind: 'healZone', power: 120, range: 4,  ct: 16, radius: 4, dur: 8, tick: 0.6,
-    desc: '大きな回復エリアを作る' });
-
-/* ------------------------------- でんき ------------------------------- */
-M({ id: 'e_dash',   name: '雷迅突き',             type: 'electric', cat: 'phys',     rank: 'B', kind: 'dashSlash', power: 70, range: 8,  ct: 7,  dash: 18, windup: 0.18, kb: 7,
-    desc: '雷の速度で長距離を突き抜ける' });
-M({ id: 'e_combo',  name: 'スパークフィスト',     type: 'electric', cat: 'phys',     rank: 'C', kind: 'combo',     power: 52, range: 3,  ct: 5,  hits: 4, gap: 0.16, kb: 6,
-    desc: '電撃をまとった4連拳' });
-M({ id: 'e_beam',   name: 'サンダーボルト',       type: 'electric', cat: 'spec',     rank: 'A', kind: 'beam',      power: 95, range: 25, ct: 12, width: 1.3, windup: 0.15, kb: 5,
-    desc: '一瞬で届く落雷光線' });
-M({ id: 'e_homing', name: 'ライトニングピクシー', type: 'electric', cat: 'atkMagic', rank: 'B', kind: 'homing',    power: 70, range: 24, ct: 8,  n: 3, speed: 16,
-    desc: '雷の妖精を3体放つ(追尾)' });
-M({ id: 'e_warp',   name: '雷脚ワープ',           type: 'electric', cat: 'support',  rank: 'C', kind: 'warp',      power: 0,  range: 12, ct: 5,
-    desc: '視線方向へ瞬間移動(一瞬無敵)' });
-
-/* ------------------------------- こおり ------------------------------- */
-M({ id: 'i_dash',    name: '氷刃の踏み込み',     type: 'ice', cat: 'phys',     rank: 'B', kind: 'dashSlash', power: 68,  range: 5.5, ct: 8,  dash: 14, kb: 7,
-    desc: '氷の刃で踏み込み斬り' });
-M({ id: 'i_slam',    name: '氷山割り',           type: 'ice', cat: 'phys',     rank: 'A', kind: 'slam',      power: 105, range: 5.5, ct: 13, jump: 14, kb: 10,
-    desc: '氷塊を叩き割る強烈な着地' });
-M({ id: 'i_barrage', name: 'ダイヤモンドダスト', type: 'ice', cat: 'spec',     rank: 'B', kind: 'barrage',   power: 72,  range: 18,  ct: 9,  shots: 6, gap: 0.11, speed: 22, spread: 0.07,
-    desc: '氷の粒を6連射' });
-M({ id: 'i_freeze',  name: '氷漬け',             type: 'ice', cat: 'support',  rank: 'B', kind: 'freeze',    power: 30,  range: 14,  ct: 8,  dur: 3, maxTargets: 2, cone: 0.6,
-    desc: '前方の敵を氷に閉じ込めて動きを封じる' });
-M({ id: 'i_sky',     name: 'アイシクルレイン',   type: 'ice', cat: 'atkMagic', rank: 'A', kind: 'skyfall',   power: 105, range: 26,  ct: 15, radius: 4.5, rain: 3, delay: 0.9,
-    desc: '氷柱の雨を降らせる' });
-
-/* -------------------------------- いわ -------------------------------- */
-M({ id: 'r_dash',    name: 'ロックブレイカー',   type: 'rock', cat: 'phys',     rank: 'C', kind: 'dashSlash', power: 48,  range: 5,   ct: 5,  dash: 12, kb: 10,
-    desc: '岩の拳で押し込む突進' });
-M({ id: 'r_slam',    name: '岩砕きの鉄槌',       type: 'rock', cat: 'phys',     rank: 'A', kind: 'slam',      power: 110, range: 6,   ct: 14, jump: 13, dive: 20, kb: 12,
-    desc: '岩を砕く鉄槌の叩きつけ' });
-M({ id: 'r_bolt',    name: 'ストーンショット',   type: 'rock', cat: 'spec',     rank: 'B', kind: 'bolt',      power: 75,  range: 22,  ct: 7,  speed: 16, radius: 1.2, aoe: 2.2, size: 0.9, kb: 8,
-    desc: '大岩を飛ばし着弾点で爆砕' });
-M({ id: 'r_sky',     name: 'ガイアフォール',     type: 'rock', cat: 'atkMagic', rank: 'A', kind: 'skyfall',   power: 115, range: 26,  ct: 17, radius: 4.5, delay: 1.0, kb: 10,
-    desc: '巨大な岩塊を落とす' });
-M({ id: 'r_barrier', name: 'ガイアウォール',     type: 'rock', cat: 'support',  rank: 'B', kind: 'barrier',   power: 90,  range: 0,   ct: 10, dur: 7,
-    desc: '大地の壁がダメージを吸収' });
-
-/* ------------------------------- はがね ------------------------------- */
-M({ id: 's_combo',   name: 'ブレイドストーム',   type: 'steel', cat: 'phys',     rank: 'B', kind: 'combo',     power: 85,  range: 3.5, ct: 9,  hits: 5, gap: 0.17, kb: 8,
-    desc: '鋼の刃で5連斬り' });
-M({ id: 's_dash',    name: '鋼鉄ランスチャージ', type: 'steel', cat: 'phys',     rank: 'A', kind: 'dashSlash', power: 100, range: 7,   ct: 12, dash: 17, kb: 9,
-    desc: '重い槍の突撃' });
-M({ id: 's_beam',    name: 'ラスターレーザー',   type: 'steel', cat: 'spec',     rank: 'B', kind: 'beam',      power: 80,  range: 24,  ct: 8,  width: 1.2, windup: 0.2, kb: 4,
-    desc: '鋼の光を一直線に' });
-M({ id: 's_homing',  name: 'ミスリルビット',     type: 'steel', cat: 'atkMagic', rank: 'C', kind: 'homing',    power: 45,  range: 22,  ct: 4,  n: 2, speed: 15,
-    desc: '銀の浮遊刃を2枚放つ(追尾)' });
-M({ id: 's_barrier', name: 'イージスシールド',   type: 'steel', cat: 'support',  rank: 'A', kind: 'barrier',   power: 140, range: 0,   ct: 15, dur: 8,
-    desc: '強固な神盾で大ダメージを吸収' });
-
-/* -------------------------------- あく -------------------------------- */
-M({ id: 'd_dash',    name: '影討ち',             type: 'dark', cat: 'phys',     rank: 'C', kind: 'dashSlash', power: 46,  range: 5,   ct: 4,  dash: 16, windup: 0.18, kb: 6,
-    desc: '影のように素早く斬る' });
-M({ id: 'd_combo',   name: 'ナイトメアクロー',   type: 'dark', cat: 'phys',     rank: 'B', kind: 'combo',     power: 76,  range: 3.5, ct: 8,  hits: 3, gap: 0.2, kb: 8,
-    desc: '悪夢の爪で3連撃' });
-M({ id: 'd_barrage', name: 'ブラックスフィア',   type: 'dark', cat: 'spec',     rank: 'B', kind: 'barrage',   power: 70,  range: 20,  ct: 8,  shots: 4, gap: 0.15, speed: 20,
-    desc: '闇の球体を4連射' });
-M({ id: 'd_zone',    name: 'ヴォイドゲート',     type: 'dark', cat: 'atkMagic', rank: 'A', kind: 'zone',      power: 108, range: 18,  ct: 16, radius: 4, dur: 5, tick: 0.5, pull: 3,
-    desc: '虚空の門を開き、敵を引き寄せつつ継続ダメージ' });
-M({ id: 'd_warp',    name: 'シャドウステップ',   type: 'dark', cat: 'support',  rank: 'B', kind: 'warp',      power: 40,  range: 16,  ct: 7,  strike: 60, strikeRange: 3.5,
-    desc: '影に潜って長距離ワープ、到着と同時に斬撃' });
-
-/* ------------------------------ ゴースト ------------------------------ */
-M({ id: 'gh_dash',   name: '幽鬼の滑走',         type: 'ghost', cat: 'phys',     rank: 'C', kind: 'dashSlash', power: 44,  range: 5,   ct: 4,  dash: 14, kb: 6,
-    desc: '霊体になって滑るように斬る' });
-M({ id: 'gh_slam',   name: '怨念の落下撃',       type: 'ghost', cat: 'phys',     rank: 'B', kind: 'slam',      power: 78,  range: 5,   ct: 10, jump: 15, kb: 9,
-    desc: '高く跳んで怨念ごと叩き落とす' });
-M({ id: 'gh_homing', name: 'ポルターオーブ',     type: 'ghost', cat: 'spec',     rank: 'C', kind: 'homing',    power: 50,  range: 24,  ct: 4,  n: 1, speed: 13, turn: 4,
-    desc: '敵を追う霊魂弾' });
-M({ id: 'gh_sky',    name: 'ファントムレイン',   type: 'ghost', cat: 'atkMagic', rank: 'B', kind: 'skyfall',   power: 80,  range: 24,  ct: 10, radius: 4, rain: 4, delay: 0.8,
-    desc: '亡霊の雨が降り注ぐ' });
-M({ id: 'gh_summon', name: 'ナイトサモン',       type: 'ghost', cat: 'support',  rank: 'A', kind: 'summon',    power: 100, range: 20,  ct: 17, n: 3, dur: 14,
-    desc: '夜の使い魔を3体召喚して敵を追わせる' });
-
-/* ------------------- S ランク(ガチャ専用・計7技) ------------------- */
-M({ id: 'n_judge',  name: 'ジャッジメントエッジ', type: 'normal',   cat: 'phys',     rank: 'S', kind: 'combo',     power: 165, range: 4,  ct: 22, hits: 6, gap: 0.15, lunge: 4, kb: 9,
-    desc: '裁きの刃で6連斬り' });
-M({ id: 'e_rail',   name: 'レールカノン',         type: 'electric', cat: 'spec',     rank: 'S', kind: 'beam',      power: 210, range: 30, ct: 25, width: 1.6, windup: 0.4, kb: 10,
-    desc: '超高電圧の閃光で一直線に貫く' });
-M({ id: 'w_tide',   name: 'タイダル・ドミニオン', type: 'water',    cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 170, range: 20, ct: 24, radius: 5.5, dur: 7, tick: 0.5,
-    desc: '大海の領域を展開し、中の敵を継続ダメージ' });
-M({ id: 'd_abyss',  name: 'アビス・コラプス',     type: 'dark',     cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 190, range: 20, ct: 27, radius: 5, dur: 6, tick: 0.5, pull: 4,
-    desc: '深淵を開き、敵を引き込んで継続ダメージ' });
-M({ id: 's_dome',   name: 'フォートレス・ドーム', type: 'steel',    cat: 'support',  rank: 'S', kind: 'barrier',   power: 260, range: 0,  ct: 22, dur: 10,
-    desc: '要塞の障壁で超大ダメージを吸収' });
-M({ id: 'g_yggdra', name: 'ユグドラシルの恵み',   type: 'grass',    cat: 'support',  rank: 'S', kind: 'healZone',  power: 200, range: 5,  ct: 24, radius: 5, dur: 10, tick: 0.6,
-    desc: '世界樹の癒やしで広範囲を長時間回復' });
-M({ id: 'gh_requiem', name: 'レクイエム・サモン', type: 'ghost',    cat: 'support',  rank: 'S', kind: 'summon',    power: 150, range: 22, ct: 26, n: 5, dur: 16,
-    desc: '亡霊の軍勢を5体召喚して敵を追わせる' });
-
-/* ------------------- テスト用 SS（初期所持・計2技） ------------------- */
-M({ id: 'i_zero',  name: 'ぜったいれいど',     type: 'ice',  cat: 'spec',     rank: 'SS', kind: 'ohko',    power: 9999, range: 16, ct: 40, windup: 0.9, cone: 0.93,
-    desc: '【一撃必殺】詠唱後、正面の敵を氷結粉砕。バリアで防げる' });
-M({ id: 'f_ragna', name: 'ラグナロク・メテオ', type: 'fire', cat: 'atkMagic', rank: 'SS', kind: 'skyfall', power: 480,  range: 34, ct: 45, radius: 6, rain: 9, delay: 1.4, height: 22, stagger: 0.18, kb: 10,
-    desc: '【最強魔法】終焉の流星群が広範囲に降り注ぐ' });
 
 /* ---------------------------------------------------------------------
  * 参照ヘルパー
@@ -2373,13 +2257,15 @@ M({ id: 'f_ragna', name: 'ラグナロク・メテオ', type: 'fire', cat: 'atkM
 Moves.ids = function () { return Moves.list.map(function (m) { return m.id; }); };
 Moves.ofType = function (type) { return Moves.list.filter(function (m) { return m.type === type; }); };
 
-/* 初回参加時の所持技(スターター): ランクCの全技 + 各タイプの先頭1技 */
+/* 初回参加時の所持技(スターター): 各タイプの ランクC から 物理2 + 特殊1 + 魔法1 (計40技) */
 Moves.initialOwned = function () {
-  var out = [], seen = {};
-  Moves.list.forEach(function (m) { if (m.rank === 'C' && !seen[m.id]) { seen[m.id] = 1; out.push(m.id); } });
+  var out = [];
   TYPE_IDS.forEach(function (t) {
-    var l = Moves.ofType(t).filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S'; });
-    if (l.length && !seen[l[0].id]) { seen[l[0].id] = 1; out.push(l[0].id); }
+    var c = Moves.ofType(t).filter(function (m) { return m.rank === 'C'; });
+    var take = function (fn, n) { c.filter(fn).slice(0, n).forEach(function (m) { out.push(m.id); }); };
+    take(function (m) { return m.cat === 'phys'; }, 2);
+    take(function (m) { return m.cat === 'spec'; }, 1);
+    take(function (m) { return m.cat === 'atkMagic' || m.cat === 'support'; }, 1);
   });
   return out;
 };
@@ -2393,6 +2279,586 @@ Moves.defaultLoadout = function (type, owned) {
   var rest = pool.filter(function (m) { return m.type !== type; });
   return own.concat(rest).slice(0, CFG.SKILL_SLOTS).map(function (m) { return m.id; });
 };
+
+// ======================== moves/01_normal.js ========================
+/* =====================================================================
+ * ノーマル (normal) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'nor_01', name: 'たいあたり', type: 'normal', cat: 'phys', rank: 'C', kind: 'combo', power: 35, range: 3.4, ct: 3, hits: 4, gap: 0.18, kb: 6, desc: '無属性の力をまとって4連撃' });
+M({ id: 'nor_02', name: 'でんこうせっか', type: 'normal', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 43, range: 7.5, ct: 4, dash: 16.8, windup: 0.18, kb: 6, desc: '無属性の力の速さで長距離を突き抜ける' });
+M({ id: 'nor_03', name: 'れんぞくパンチ', type: 'normal', cat: 'phys', rank: 'C', kind: 'combo', power: 49, range: 3.2, ct: 4, hits: 2, gap: 0.2, kb: 6, desc: '無属性の力をまとって2連撃' });
+M({ id: 'nor_04', name: 'とっしん', type: 'normal', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_05', name: 'きりさく', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 63, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '無属性の力をまとって3連撃' });
+M({ id: 'nor_06', name: 'メガトンパンチ', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 62, range: 3.5, ct: 7, hits: 4, gap: 0.18, kb: 7, desc: '無属性の力をまとって4連撃' });
+M({ id: 'nor_07', name: 'メガトンキック', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 65, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '無属性の力をまとって4連撃' });
+M({ id: 'nor_08', name: 'ブレイククロー', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 64, range: 3.6, ct: 8, hits: 5, gap: 0.17, kb: 7, desc: '無属性の力をまとって5連撃' });
+M({ id: 'nor_09', name: 'ねこだまし', type: 'normal', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 79, range: 6.2, ct: 8, dash: 14.8, kb: 7, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_10', name: 'のしかかり', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 76, range: 3.5, ct: 9, hits: 4, gap: 0.18, kb: 7, desc: '無属性の力をまとって4連撃' });
+M({ id: 'nor_11', name: 'スピンスラッシュ', type: 'normal', cat: 'phys', rank: 'B', kind: 'combo', power: 74, range: 3.6, ct: 9, hits: 5, gap: 0.17, kb: 7, desc: '無属性の力をまとって5連撃' });
+M({ id: 'nor_12', name: 'からげんき', type: 'normal', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 101, range: 6.1, ct: 12, dash: 14.4, kb: 8, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_13', name: 'ロケットずつき', type: 'normal', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 108, range: 6.3, ct: 13, dash: 15, kb: 8, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_14', name: 'しんそく', type: 'normal', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 8.4, ct: 14, dash: 18.6, windup: 0.18, kb: 8, desc: '無属性の力の速さで長距離を突き抜ける' });
+M({ id: 'nor_15', name: 'すてみタックル', type: 'normal', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 124, range: 6.7, ct: 16, dash: 16, kb: 8, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_16', name: 'がむしゃら', type: 'normal', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 131, range: 7, ct: 17, dash: 16.6, kb: 8, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_17', name: 'スタンピード', type: 'normal', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 148, range: 6.5, ct: 22, dash: 15.4, kb: 9, desc: '無属性の力をまとって一気に踏み込み斬りつける' });
+M({ id: 'nor_18', name: 'ギガインパクト', type: 'normal', cat: 'phys', rank: 'S', kind: 'slam', power: 180, range: 6.4, ct: 25, jump: 14.1, kb: 11, desc: '跳び上がって無属性の力の衝撃波を叩きつける' });
+M({ id: 'nor_19', name: 'じばく', type: 'normal', cat: 'phys', rank: 'S', kind: 'slam', power: 212, range: 6.7, ct: 28, jump: 14.1, kb: 11, desc: '跳び上がって無属性の力の衝撃波を叩きつける' });
+M({ id: 'nor_20', name: 'だいばくはつ', type: 'normal', cat: 'phys', rank: 'SS', kind: 'slam', power: 390, range: 9, ct: 42, jump: 16, kb: 12, desc: '跳び上がって無属性の力の衝撃波を叩きつける' });
+M({ id: 'nor_21', name: 'こだまショット', type: 'normal', cat: 'spec', rank: 'C', kind: 'barrage', power: 30, range: 18, ct: 3, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '無属性の力の弾を5連射' });
+M({ id: 'nor_22', name: 'スピードスター', type: 'normal', cat: 'spec', rank: 'C', kind: 'barrage', power: 35, range: 18, ct: 4, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '無属性の力の弾を5連射' });
+M({ id: 'nor_23', name: 'エコーボイス', type: 'normal', cat: 'spec', rank: 'C', kind: 'beam', power: 44, range: 24, ct: 4, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '無属性の力の波動で一直線の敵をまとめて貫く' });
+M({ id: 'nor_24', name: 'ラピッドショット', type: 'normal', cat: 'spec', rank: 'C', kind: 'barrage', power: 44, range: 18, ct: 5, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '無属性の力の弾を5連射' });
+M({ id: 'nor_25', name: 'りんしょう', type: 'normal', cat: 'spec', rank: 'B', kind: 'barrage', power: 55, range: 19, ct: 7, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '無属性の力の弾を5連射' });
+M({ id: 'nor_26', name: 'ソニックウェーブ', type: 'normal', cat: 'spec', rank: 'B', kind: 'beam', power: 60, range: 26, ct: 7, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '無属性の力の波動で一直線の敵をまとめて貫く' });
+M({ id: 'nor_27', name: 'トライアタック', type: 'normal', cat: 'spec', rank: 'B', kind: 'bolt', power: 71, range: 22, ct: 8, speed: 21.5, kb: 5, desc: '無属性の力の弾を高速で飛ばす' });
+M({ id: 'nor_28', name: 'エアブラスト', type: 'normal', cat: 'spec', rank: 'B', kind: 'bolt', power: 75, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.6, size: 0.9, kb: 8, desc: '無属性の力の弾を飛ばし、着弾点で爆発' });
+M({ id: 'nor_29', name: 'ニュートラルパルス', type: 'normal', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '無属性の力の波動で一直線の敵をまとめて貫く' });
+M({ id: 'nor_30', name: 'ウェザーボール', type: 'normal', cat: 'spec', rank: 'B', kind: 'homing', power: 68, range: 23, ct: 9, n: 3, speed: 14, turn: 3.5, desc: '敵を追う無属性の力の魔力球を3発' });
+M({ id: 'nor_31', name: 'キャノンボール', type: 'normal', cat: 'spec', rank: 'B', kind: 'bolt', power: 87, range: 22, ct: 9, speed: 16, radius: 1.2, aoe: 2.7, size: 0.9, kb: 8, desc: '無属性の力の弾を飛ばし、着弾点で爆発' });
+M({ id: 'nor_32', name: 'パワーウェーブ', type: 'normal', cat: 'spec', rank: 'A', kind: 'beam', power: 91, range: 28, ct: 12, width: 2.3, windup: 0.5, pierce: true, kb: 7, desc: '無属性の力の波動で一直線の敵をまとめて貫く' });
+M({ id: 'nor_33', name: 'スターダスト', type: 'normal', cat: 'spec', rank: 'A', kind: 'barrage', power: 90, range: 21, ct: 13, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '無属性の力の弾を5連射' });
+M({ id: 'nor_34', name: 'プリズムビーム', type: 'normal', cat: 'spec', rank: 'A', kind: 'beam', power: 116, range: 26, ct: 14, width: 1.6, windup: 0.3, kb: 5, desc: '無属性の力の光線を一直線に発射' });
+M({ id: 'nor_35', name: 'ハイパーボイス', type: 'normal', cat: 'spec', rank: 'A', kind: 'beam', power: 111, range: 28, ct: 16, width: 2.5, windup: 0.5, pierce: true, kb: 7, desc: '無属性の力の波動で一直線の敵をまとめて貫く' });
+M({ id: 'nor_36', name: 'ばくおんぱ', type: 'normal', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '無属性の力の弾を飛ばし、着弾点で爆発' });
+M({ id: 'nor_37', name: 'クリアレーザー', type: 'normal', cat: 'spec', rank: 'S', kind: 'beam', power: 148, range: 28, ct: 22, width: 1.6, windup: 0.4, kb: 5, desc: '無属性の力の光線を一直線に発射' });
+M({ id: 'nor_38', name: 'フラッシュノヴァ', type: 'normal', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 18, radius: 1.2, aoe: 3.2, size: 0.9, kb: 8, desc: '無属性の力の弾を飛ばし、着弾点で爆発' });
+M({ id: 'nor_39', name: 'はかいこうせん', type: 'normal', cat: 'spec', rank: 'S', kind: 'beam', power: 212, range: 28, ct: 28, width: 1.8, windup: 0.4, kb: 5, desc: '無属性の力の光線を一直線に発射' });
+M({ id: 'nor_40', name: 'アルティメットレイ', type: 'normal', cat: 'spec', rank: 'SS', kind: 'beam', power: 390, range: 34, ct: 42, width: 2.6, windup: 0.8, kb: 5, pierce: true, desc: '無属性の力の光線を一直線に発射' });
+M({ id: 'nor_41', name: 'マジックミサイル', type: 'normal', cat: 'atkMagic', rank: 'C', kind: 'homing', power: 31, range: 22, ct: 3, n: 3, speed: 13, turn: 3.5, desc: '敵を追う無属性の力の魔力球を3発' });
+M({ id: 'nor_42', name: 'ヘイスト', type: 'normal', cat: 'support', rank: 'C', kind: 'buff', power: 37, range: 0, ct: 5, dur: 8.7, buffs: { spd: 1.16 }, desc: '無属性の力の加護で素早さが一時的に上がる' });
+M({ id: 'nor_43', name: 'ブレイドオーラ', type: 'normal', cat: 'support', rank: 'B', kind: 'buff', power: 48, range: 0, ct: 7, dur: 8.8, buffs: { atk: 1.3, spa: 1.3 }, desc: '無属性の力の加護で攻撃・特攻が一時的に上がる' });
+M({ id: 'nor_44', name: 'まもる', type: 'normal', cat: 'support', rank: 'B', kind: 'barrier', power: 100, range: 0, ct: 9, dur: 7.2, desc: '無属性の力の障壁がダメージを吸収' });
+M({ id: 'nor_45', name: 'グラビティドーム', type: 'normal', cat: 'support', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 12, radius: 4.3, dur: 6.4, tick: 0.5, pull: 3.6, desc: '無属性の力の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'nor_46', name: 'エコーロック', type: 'normal', cat: 'support', rank: 'A', kind: 'freeze', power: 50, range: 14, ct: 14, dur: 4.5, maxTargets: 3, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'nor_47', name: '衝撃波カウンター', type: 'normal', cat: 'support', rank: 'A', kind: 'barrier', power: 159, range: 0, ct: 17, dur: 8.4, desc: '無属性の力の障壁がダメージを吸収' });
+M({ id: 'nor_48', name: 'ねむる', type: 'normal', cat: 'support', rank: 'S', kind: 'healZone', power: 219, range: 4.4, ct: 22, radius: 4.7, dur: 7.4, tick: 0.6, desc: '無属性の力の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'nor_49', name: 'マナチャージ', type: 'normal', cat: 'support', rank: 'S', kind: 'buff', power: 157, range: 0, ct: 28, dur: 13.2, buffs: { mag: 1.5, spd: 1.4 }, desc: '無属性の力の加護で魔法・素早さが一時的に上がる' });
+M({ id: 'nor_50', name: 'コピーキャット', type: 'normal', cat: 'support', rank: 'SS', kind: 'buff', power: 216, range: 0, ct: 42, dur: 14, buffs: { all: 1.7 }, desc: '無属性の力の加護で全能力が一時的に上がる' });
+
+// ======================== moves/02_fire.js ========================
+/* =====================================================================
+ * ほのお (fire) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'fir_01', name: 'ニトロチャージ', type: 'fire', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 38, range: 5.2, ct: 3, dash: 12.4, kb: 6, desc: '炎をまとって一気に踏み込み斬りつける' });
+M({ id: 'fir_02', name: 'かえんぐるま', type: 'fire', cat: 'phys', rank: 'C', kind: 'combo', power: 40, range: 3.4, ct: 4, hits: 4, gap: 0.18, kb: 6, desc: '炎をまとって4連撃' });
+M({ id: 'fir_03', name: 'ほのおのキバ', type: 'fire', cat: 'phys', rank: 'C', kind: 'combo', power: 49, range: 3.2, ct: 4, hits: 2, gap: 0.2, kb: 6, desc: '炎をまとって2連撃' });
+M({ id: 'fir_04', name: 'ほのおのパンチ', type: 'fire', cat: 'phys', rank: 'C', kind: 'combo', power: 54, range: 3.3, ct: 5, hits: 3, gap: 0.19, kb: 6, desc: '炎をまとって3連撃' });
+M({ id: 'fir_05', name: 'ほのおのムチ', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 58, range: 3.5, ct: 7, hits: 4, gap: 0.18, kb: 7, desc: '炎をまとって4連撃' });
+M({ id: 'fir_06', name: 'ほのおのツノ', type: 'fire', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 67, range: 5.8, ct: 7, dash: 13.8, kb: 7, desc: '炎をまとって一気に踏み込み斬りつける' });
+M({ id: 'fir_07', name: 'やきつくすツメ', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 71, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '炎をまとって3連撃' });
+M({ id: 'fir_08', name: 'たいまつぎり', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 69, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '炎をまとって4連撃' });
+M({ id: 'fir_09', name: 'フレイムラッシュ', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 79, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '炎をまとって3連撃' });
+M({ id: 'fir_10', name: 'バーンストライク', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 76, range: 3.5, ct: 9, hits: 4, gap: 0.18, kb: 7, desc: '炎をまとって4連撃' });
+M({ id: 'fir_11', name: 'ファイアスラスト', type: 'fire', cat: 'phys', rank: 'B', kind: 'combo', power: 87, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '炎をまとって3連撃' });
+M({ id: 'fir_12', name: 'ヒートスタンプ', type: 'fire', cat: 'phys', rank: 'A', kind: 'slam', power: 101, range: 5.6, ct: 12, jump: 13.4, kb: 10, desc: '跳び上がって炎の衝撃波を叩きつける' });
+M({ id: 'fir_13', name: 'ブレイズキック', type: 'fire', cat: 'phys', rank: 'A', kind: 'combo', power: 100, range: 3.6, ct: 13, hits: 4, gap: 0.18, kb: 8, desc: '炎をまとって4連撃' });
+M({ id: 'fir_14', name: 'イグニッション', type: 'fire', cat: 'phys', rank: 'A', kind: 'combo', power: 107, range: 3.6, ct: 14, hits: 4, gap: 0.18, kb: 8, desc: '炎をまとって4連撃' });
+M({ id: 'fir_15', name: 'マグマナックル', type: 'fire', cat: 'phys', rank: 'A', kind: 'combo', power: 124, range: 3.5, ct: 16, hits: 3, gap: 0.19, kb: 8, desc: '炎をまとって3連撃' });
+M({ id: 'fir_16', name: 'ようがんダイブ', type: 'fire', cat: 'phys', rank: 'A', kind: 'slam', power: 131, range: 6.2, ct: 17, jump: 13.4, kb: 10, desc: '跳び上がって炎の衝撃波を叩きつける' });
+M({ id: 'fir_17', name: 'フレアドライブ', type: 'fire', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 148, range: 6.5, ct: 22, dash: 15.4, kb: 9, desc: '炎をまとって一気に踏み込み斬りつける' });
+M({ id: 'fir_18', name: 'メテオタックル', type: 'fire', cat: 'phys', rank: 'S', kind: 'slam', power: 180, range: 6.4, ct: 25, jump: 14.1, kb: 11, desc: '跳び上がって炎の衝撃波を叩きつける' });
+M({ id: 'fir_19', name: 'せいなるほのお', type: 'fire', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 7.4, ct: 28, dash: 17.6, kb: 9, desc: '炎をまとって一気に踏み込み斬りつける' });
+M({ id: 'fir_20', name: 'Ｖジェネレート', type: 'fire', cat: 'phys', rank: 'SS', kind: 'dashSlash', power: 390, range: 9.1, ct: 42, dash: 20.2, windup: 0.18, kb: 10, desc: '炎の速さで長距離を突き抜ける' });
+M({ id: 'fir_21', name: 'ひのこ', type: 'fire', cat: 'spec', rank: 'C', kind: 'barrage', power: 30, range: 18, ct: 3, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '炎の弾を5連射' });
+M({ id: 'fir_22', name: 'はじけるほのお', type: 'fire', cat: 'spec', rank: 'C', kind: 'homing', power: 39, range: 22, ct: 4, n: 2, speed: 13, turn: 3.5, desc: '敵を追う炎の魔力球を2発' });
+M({ id: 'fir_23', name: 'マジカルフレイム', type: 'fire', cat: 'spec', rank: 'C', kind: 'beam', power: 49, range: 22, ct: 4, width: 1.4, windup: 0.2, kb: 5, desc: '炎の光線を一直線に発射' });
+M({ id: 'fir_24', name: 'ファイアボール', type: 'fire', cat: 'spec', rank: 'C', kind: 'homing', power: 49, range: 22, ct: 5, n: 2, speed: 13, turn: 3.5, desc: '敵を追う炎の魔力球を2発' });
+M({ id: 'fir_25', name: 'ほむらのや', type: 'fire', cat: 'spec', rank: 'B', kind: 'homing', power: 63, range: 23, ct: 7, n: 1, speed: 14, turn: 3.5, desc: '敵を追う炎の魔力球を1発' });
+M({ id: 'fir_26', name: 'かえんほうしゃ', type: 'fire', cat: 'spec', rank: 'B', kind: 'bolt', power: 67, range: 22, ct: 7, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_27', name: 'ふんえん', type: 'fire', cat: 'spec', rank: 'B', kind: 'barrage', power: 57, range: 19, ct: 8, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '炎の弾を5連射' });
+M({ id: 'fir_28', name: 'ヒートスフィア', type: 'fire', cat: 'spec', rank: 'B', kind: 'homing', power: 61, range: 23, ct: 8, n: 3, speed: 14, turn: 3.5, desc: '敵を追う炎の魔力球を3発' });
+M({ id: 'fir_29', name: 'バーストフレイム', type: 'fire', cat: 'spec', rank: 'B', kind: 'bolt', power: 79, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.6, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_30', name: 'ねっぷう', type: 'fire', cat: 'spec', rank: 'B', kind: 'bolt', power: 83, range: 22, ct: 9, speed: 21.5, kb: 5, desc: '炎の弾を高速で飛ばす' });
+M({ id: 'fir_31', name: 'ソルキャノン', type: 'fire', cat: 'spec', rank: 'B', kind: 'bolt', power: 87, range: 22, ct: 9, speed: 16, radius: 1.2, aoe: 2.7, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_32', name: 'だいもんじ', type: 'fire', cat: 'spec', rank: 'A', kind: 'bolt', power: 101, range: 24, ct: 12, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_33', name: 'ようがんほう', type: 'fire', cat: 'spec', rank: 'A', kind: 'bolt', power: 108, range: 24, ct: 13, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_34', name: 'クリムゾンブラスト', type: 'fire', cat: 'spec', rank: 'A', kind: 'bolt', power: 116, range: 24, ct: 14, speed: 17, radius: 1.2, aoe: 2.9, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_35', name: 'れんごく', type: 'fire', cat: 'spec', rank: 'A', kind: 'barrage', power: 99, range: 21, ct: 16, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '炎の弾を5連射' });
+M({ id: 'fir_36', name: 'オーバーヒート', type: 'fire', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 23, kb: 5, desc: '炎の弾を高速で飛ばす' });
+M({ id: 'fir_37', name: 'インフェルノレイ', type: 'fire', cat: 'spec', rank: 'S', kind: 'beam', power: 148, range: 28, ct: 22, width: 1.6, windup: 0.4, kb: 5, desc: '炎の光線を一直線に発射' });
+M({ id: 'fir_38', name: 'ふんか', type: 'fire', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 18, radius: 1.2, aoe: 3.2, size: 0.9, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_39', name: 'プロミネンス', type: 'fire', cat: 'spec', rank: 'S', kind: 'barrage', power: 169, range: 22, ct: 28, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '炎の弾を5連射' });
+M({ id: 'fir_40', name: 'エターナルフレア', type: 'fire', cat: 'spec', rank: 'SS', kind: 'bolt', power: 390, range: 28, ct: 42, speed: 19, radius: 1.2, aoe: 6.5, size: 1.4, kb: 8, desc: '炎の弾を飛ばし、着弾点で爆発' });
+M({ id: 'fir_41', name: 'ウィルオウィスプ', type: 'fire', cat: 'atkMagic', rank: 'C', kind: 'homing', power: 34, range: 22, ct: 3, n: 2, speed: 13, turn: 3.5, desc: '敵を追う炎の魔力球を2発' });
+M({ id: 'fir_42', name: 'ファイアウォール', type: 'fire', cat: 'atkMagic', rank: 'C', kind: 'zone', power: 38, range: 18, ct: 5, radius: 3.6, dur: 5, tick: 0.5, desc: '炎の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'fir_43', name: 'ブレイズリング', type: 'fire', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 55, range: 18, ct: 7, radius: 3.8, dur: 5.7, tick: 0.5, desc: '炎の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'fir_44', name: 'サンライトフィールド', type: 'fire', cat: 'support', rank: 'B', kind: 'healZone', power: 100, range: 3.8, ct: 9, radius: 3.9, dur: 5.8, tick: 0.6, desc: '炎の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'fir_45', name: 'ファイアサーペント', type: 'fire', cat: 'atkMagic', rank: 'A', kind: 'homing', power: 90, range: 25, ct: 12, n: 4, speed: 15, turn: 3.5, desc: '敵を追う炎の魔力球を4発' });
+M({ id: 'fir_46', name: 'オーバーヒート解除', type: 'fire', cat: 'support', rank: 'A', kind: 'buff', power: 87, range: 0, ct: 14, dur: 11, buffs: { spa: 1.4, spd: 1.32 }, desc: '炎の加護で特攻・素早さが一時的に上がる' });
+M({ id: 'fir_47', name: 'イグニッションボム', type: 'fire', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 131, range: 27, ct: 17, radius: 4.8, delay: 0.9, kb: 8, desc: '狙った地点に炎を降らせる' });
+M({ id: 'fir_48', name: 'マグマサモン', type: 'fire', cat: 'support', rank: 'S', kind: 'summon', power: 219, range: 20, ct: 22, n: 4, dur: 18, desc: '使い魔を4体召喚して敵を追わせる' });
+M({ id: 'fir_49', name: 'ヘルファイアゾーン', type: 'fire', cat: 'support', rank: 'S', kind: 'zone', power: 148, range: 18, ct: 28, radius: 5.1, dur: 7.1, tick: 0.5, pull: 3.9, desc: '炎の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'fir_50', name: 'メテオトラップ', type: 'fire', cat: 'support', rank: 'SS', kind: 'skyfall', power: 390, range: 34, ct: 42, radius: 6, rain: 9, delay: 1.4, height: 22, stagger: 0.18, kb: 8, desc: '炎の雨を降り注がせる' });
+
+// ======================== moves/03_water.js ========================
+/* =====================================================================
+ * みず (water) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'wat_01', name: 'アクアジェット', type: 'water', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 38, range: 7.3, ct: 3, dash: 16.3, windup: 0.18, kb: 6, desc: '水の速さで長距離を突き抜ける' });
+M({ id: 'wat_02', name: 'クイックターン', type: 'water', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 43, range: 5.5, ct: 4, dash: 13.2, kb: 6, desc: '水をまとって一気に踏み込み斬りつける' });
+M({ id: 'wat_03', name: 'ジェットパンチ', type: 'water', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 49, range: 7.8, ct: 4, dash: 17.2, windup: 0.18, kb: 6, desc: '水の速さで長距離を突き抜ける' });
+M({ id: 'wat_04', name: 'スプラッシュラッシュ', type: 'water', cat: 'phys', rank: 'C', kind: 'combo', power: 54, range: 3.3, ct: 5, hits: 3, gap: 0.19, kb: 6, desc: '水をまとって3連撃' });
+M({ id: 'wat_05', name: 'シェルブレード', type: 'water', cat: 'phys', rank: 'B', kind: 'combo', power: 63, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '水をまとって3連撃' });
+M({ id: 'wat_06', name: 'アクアテール', type: 'water', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 67, range: 5.8, ct: 7, dash: 13.8, kb: 7, desc: '水をまとって一気に踏み込み斬りつける' });
+M({ id: 'wat_07', name: 'たきのぼり', type: 'water', cat: 'phys', rank: 'B', kind: 'combo', power: 71, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '水をまとって3連撃' });
+M({ id: 'wat_08', name: 'ストリームキック', type: 'water', cat: 'phys', rank: 'B', kind: 'combo', power: 75, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '水をまとって3連撃' });
+M({ id: 'wat_09', name: 'サーフダイブ', type: 'water', cat: 'phys', rank: 'B', kind: 'slam', power: 79, range: 5.5, ct: 8, jump: 12.7, kb: 9, desc: '跳び上がって水の衝撃波を叩きつける' });
+M({ id: 'wat_10', name: 'レインスラッシュ', type: 'water', cat: 'phys', rank: 'B', kind: 'combo', power: 70, range: 3.6, ct: 9, hits: 5, gap: 0.17, kb: 7, desc: '水をまとって5連撃' });
+M({ id: 'wat_11', name: 'コーラルスピア', type: 'water', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 87, range: 8.3, ct: 9, dash: 18.5, windup: 0.18, kb: 7, desc: '水の速さで長距離を突き抜ける' });
+M({ id: 'wat_12', name: 'アクアブレイク', type: 'water', cat: 'phys', rank: 'A', kind: 'combo', power: 93, range: 3.6, ct: 12, hits: 4, gap: 0.18, kb: 8, desc: '水をまとって4連撃' });
+M({ id: 'wat_13', name: 'クラブハンマー', type: 'water', cat: 'phys', rank: 'A', kind: 'slam', power: 108, range: 5.8, ct: 13, jump: 13.4, kb: 10, desc: '跳び上がって水の衝撃波を叩きつける' });
+M({ id: 'wat_14', name: 'タイダルスラッシュ', type: 'water', cat: 'phys', rank: 'A', kind: 'combo', power: 99, range: 3.7, ct: 14, hits: 5, gap: 0.17, kb: 8, desc: '水をまとって5連撃' });
+M({ id: 'wat_15', name: 'シャークバイト', type: 'water', cat: 'phys', rank: 'A', kind: 'combo', power: 124, range: 3.5, ct: 16, hits: 3, gap: 0.19, kb: 8, desc: '水をまとって3連撃' });
+M({ id: 'wat_16', name: 'アンカーストライク', type: 'water', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 131, range: 7, ct: 17, dash: 16.6, kb: 8, desc: '水をまとって一気に踏み込み斬りつける' });
+M({ id: 'wat_17', name: 'ウェーブタックル', type: 'water', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 148, range: 6.5, ct: 22, dash: 15.4, kb: 9, desc: '水をまとって一気に踏み込み斬りつける' });
+M({ id: 'wat_18', name: 'ハイドロクラッシュ', type: 'water', cat: 'phys', rank: 'S', kind: 'slam', power: 180, range: 6.4, ct: 25, jump: 14.1, kb: 11, desc: '跳び上がって水の衝撃波を叩きつける' });
+M({ id: 'wat_19', name: 'アビスチャージ', type: 'water', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 7.4, ct: 28, dash: 17.6, kb: 9, desc: '水をまとって一気に踏み込み斬りつける' });
+M({ id: 'wat_20', name: 'リヴァイアサンファング', type: 'water', cat: 'phys', rank: 'SS', kind: 'dashSlash', power: 390, range: 9.1, ct: 42, dash: 20.2, windup: 0.18, kb: 10, desc: '水の速さで長距離を突き抜ける' });
+M({ id: 'wat_21', name: 'みずでっぽう', type: 'water', cat: 'spec', rank: 'C', kind: 'bolt', power: 38, range: 20, ct: 3, speed: 15, radius: 1.2, aoe: 2.1, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_22', name: 'あわシャワー', type: 'water', cat: 'spec', rank: 'C', kind: 'barrage', power: 35, range: 18, ct: 4, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '水の弾を5連射' });
+M({ id: 'wat_23', name: 'みずのはどう', type: 'water', cat: 'spec', rank: 'C', kind: 'beam', power: 44, range: 24, ct: 4, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '水の波動で一直線の敵をまとめて貫く' });
+M({ id: 'wat_24', name: 'バブルこうせん', type: 'water', cat: 'spec', rank: 'C', kind: 'beam', power: 54, range: 22, ct: 5, width: 1.5, windup: 0.2, kb: 5, desc: '水の光線を一直線に発射' });
+M({ id: 'wat_25', name: 'レインキャノン', type: 'water', cat: 'spec', rank: 'B', kind: 'bolt', power: 63, range: 22, ct: 7, speed: 16, radius: 1.2, aoe: 2.4, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_26', name: 'ねっとう', type: 'water', cat: 'spec', rank: 'B', kind: 'barrage', power: 55, range: 19, ct: 7, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '水の弾を5連射' });
+M({ id: 'wat_27', name: 'ミストレーザー', type: 'water', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 24, ct: 8, width: 1.4, windup: 0.3, kb: 5, desc: '水の光線を一直線に発射' });
+M({ id: 'wat_28', name: 'アクアビーム', type: 'water', cat: 'spec', rank: 'B', kind: 'beam', power: 75, range: 24, ct: 8, width: 1.5, windup: 0.3, kb: 5, desc: '水の光線を一直線に発射' });
+M({ id: 'wat_29', name: 'なみのり', type: 'water', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '水の波動で一直線の敵をまとめて貫く' });
+M({ id: 'wat_30', name: 'スチームブラスト', type: 'water', cat: 'spec', rank: 'B', kind: 'bolt', power: 83, range: 22, ct: 9, speed: 16, radius: 1.2, aoe: 2.6, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_31', name: 'マーメイドソング', type: 'water', cat: 'spec', rank: 'B', kind: 'beam', power: 87, range: 24, ct: 9, width: 1.6, windup: 0.3, kb: 5, desc: '水の光線を一直線に発射' });
+M({ id: 'wat_32', name: 'だくりゅう', type: 'water', cat: 'spec', rank: 'A', kind: 'bolt', power: 101, range: 24, ct: 12, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_33', name: 'トレントウェーブ', type: 'water', cat: 'spec', rank: 'A', kind: 'beam', power: 97, range: 28, ct: 13, width: 2.4, windup: 0.5, pierce: true, kb: 7, desc: '水の波動で一直線の敵をまとめて貫く' });
+M({ id: 'wat_34', name: 'ディープパルス', type: 'water', cat: 'spec', rank: 'A', kind: 'beam', power: 104, range: 28, ct: 14, width: 2.4, windup: 0.5, pierce: true, kb: 7, desc: '水の波動で一直線の敵をまとめて貫く' });
+M({ id: 'wat_35', name: 'ハイドロポンプ', type: 'water', cat: 'spec', rank: 'A', kind: 'bolt', power: 124, range: 24, ct: 16, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_36', name: 'メイルシュトローム', type: 'water', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_37', name: 'しおふき', type: 'water', cat: 'spec', rank: 'S', kind: 'bolt', power: 148, range: 26, ct: 22, speed: 18, radius: 1.2, aoe: 3.1, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_38', name: 'ハイドロカノン', type: 'water', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 18, radius: 1.2, aoe: 3.2, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_39', name: 'ブルーノヴァ', type: 'water', cat: 'spec', rank: 'S', kind: 'bolt', power: 212, range: 26, ct: 28, speed: 18, radius: 1.2, aoe: 3.4, size: 0.9, kb: 8, desc: '水の弾を飛ばし、着弾点で爆発' });
+M({ id: 'wat_40', name: 'ポセイドンレイ', type: 'water', cat: 'spec', rank: 'SS', kind: 'beam', power: 390, range: 34, ct: 42, width: 2.6, windup: 0.8, kb: 5, pierce: true, desc: '水の光線を一直線に発射' });
+M({ id: 'wat_41', name: 'サーフブースト', type: 'water', cat: 'support', rank: 'C', kind: 'buff', power: 29, range: 0, ct: 3, dur: 7.3, buffs: { spd: 1.16 }, desc: '水の加護で素早さが一時的に上がる' });
+M({ id: 'wat_42', name: 'クレンジング', type: 'water', cat: 'support', rank: 'C', kind: 'healZone', power: 62, range: 3.5, ct: 5, radius: 3.5, dur: 5, tick: 0.6, desc: '水の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'wat_43', name: 'レインフィールド', type: 'water', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 55, range: 18, ct: 7, radius: 3.8, dur: 5.7, tick: 0.5, desc: '水の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'wat_44', name: 'うずしおトラップ', type: 'water', cat: 'support', rank: 'B', kind: 'zone', power: 61, range: 18, ct: 9, radius: 4.1, dur: 5.7, tick: 0.5, pull: 3.3, desc: '水の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'wat_45', name: 'ゲイザー', type: 'water', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 101, range: 27, ct: 12, radius: 4.5, delay: 0.9, kb: 8, desc: '狙った地点に水を降らせる' });
+M({ id: 'wat_46', name: 'いやしの泉', type: 'water', cat: 'support', rank: 'A', kind: 'healZone', power: 145, range: 4.1, ct: 14, radius: 4.3, dur: 6.6, tick: 0.6, desc: '水の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'wat_47', name: 'ウォーターミラー', type: 'water', cat: 'support', rank: 'A', kind: 'barrier', power: 159, range: 0, ct: 17, dur: 8.4, desc: '水の障壁がダメージを吸収' });
+M({ id: 'wat_48', name: 'アシッドレイン陣', type: 'water', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, desc: '水の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'wat_49', name: 'タイダルウェーブ', type: 'water', cat: 'support', rank: 'S', kind: 'skyfall', power: 169, range: 28, ct: 28, radius: 5.1, delay: 0.9, rain: 5, kb: 8, desc: '水の雨を降り注がせる' });
+M({ id: 'wat_50', name: 'バブルプリズン', type: 'water', cat: 'support', rank: 'SS', kind: 'freeze', power: 70, range: 14, ct: 42, dur: 6, maxTargets: 5, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+
+// ======================== moves/04_grass.js ========================
+/* =====================================================================
+ * くさ (grass) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'gra_01', name: 'つるのムチ', type: 'grass', cat: 'phys', rank: 'C', kind: 'combo', power: 38, range: 3.3, ct: 3, hits: 3, gap: 0.19, kb: 6, desc: '草木をまとって3連撃' });
+M({ id: 'gra_02', name: 'グラススライダー', type: 'grass', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 43, range: 5.5, ct: 4, dash: 13.2, kb: 6, desc: '草木をまとって一気に踏み込み斬りつける' });
+M({ id: 'gra_03', name: 'タネマシンガン', type: 'grass', cat: 'phys', rank: 'C', kind: 'combo', power: 45, range: 3.4, ct: 4, hits: 4, gap: 0.18, kb: 6, desc: '草木をまとって4連撃' });
+M({ id: 'gra_04', name: 'ニードルアーム', type: 'grass', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '草木をまとって一気に踏み込み斬りつける' });
+M({ id: 'gra_05', name: 'タネばくだん', type: 'grass', cat: 'phys', rank: 'B', kind: 'combo', power: 58, range: 3.5, ct: 7, hits: 4, gap: 0.18, kb: 7, desc: '草木をまとって4連撃' });
+M({ id: 'gra_06', name: 'トロピカルキック', type: 'grass', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '草木をまとって3連撃' });
+M({ id: 'gra_07', name: 'ウッドホーン', type: 'grass', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 71, range: 5.9, ct: 8, dash: 14.2, kb: 7, desc: '草木をまとって一気に踏み込み斬りつける' });
+M({ id: 'gra_08', name: 'ドラムアタック', type: 'grass', cat: 'phys', rank: 'B', kind: 'combo', power: 75, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '草木をまとって3連撃' });
+M({ id: 'gra_09', name: 'ソーンラッシュ', type: 'grass', cat: 'phys', rank: 'B', kind: 'combo', power: 79, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '草木をまとって3連撃' });
+M({ id: 'gra_10', name: 'バンブースピア', type: 'grass', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 83, range: 8.2, ct: 9, dash: 18.3, windup: 0.18, kb: 7, desc: '草木の速さで長距離を突き抜ける' });
+M({ id: 'gra_11', name: 'はなふぶき', type: 'grass', cat: 'phys', rank: 'B', kind: 'combo', power: 80, range: 3.5, ct: 9, hits: 4, gap: 0.18, kb: 7, desc: '草木をまとって4連撃' });
+M({ id: 'gra_12', name: 'トリックフラワー', type: 'grass', cat: 'phys', rank: 'A', kind: 'combo', power: 101, range: 3.5, ct: 12, hits: 3, gap: 0.19, kb: 8, desc: '草木をまとって3連撃' });
+M({ id: 'gra_13', name: 'リーフブレード', type: 'grass', cat: 'phys', rank: 'A', kind: 'combo', power: 92, range: 3.7, ct: 13, hits: 5, gap: 0.17, kb: 8, desc: '草木をまとって5連撃' });
+M({ id: 'gra_14', name: 'フォレストスマッシュ', type: 'grass', cat: 'phys', rank: 'A', kind: 'slam', power: 116, range: 5.9, ct: 14, jump: 13.4, kb: 10, desc: '跳び上がって草木の衝撃波を叩きつける' });
+M({ id: 'gra_15', name: 'ヴァインクラッシュ', type: 'grass', cat: 'phys', rank: 'A', kind: 'slam', power: 124, range: 6, ct: 16, jump: 13.4, kb: 10, desc: '跳び上がって草木の衝撃波を叩きつける' });
+M({ id: 'gra_16', name: 'リーフストーム斬', type: 'grass', cat: 'phys', rank: 'A', kind: 'combo', power: 112, range: 3.7, ct: 17, hits: 5, gap: 0.17, kb: 8, desc: '草木をまとって5連撃' });
+M({ id: 'gra_17', name: 'パワーウィップ', type: 'grass', cat: 'phys', rank: 'S', kind: 'combo', power: 130, range: 3.9, ct: 22, hits: 6, gap: 0.16, kb: 9, desc: '草木をまとって6連撃' });
+M({ id: 'gra_18', name: 'ウッドハンマー', type: 'grass', cat: 'phys', rank: 'S', kind: 'slam', power: 180, range: 6.4, ct: 25, jump: 14.1, kb: 11, desc: '跳び上がって草木の衝撃波を叩きつける' });
+M({ id: 'gra_19', name: 'ソーラーブレード', type: 'grass', cat: 'phys', rank: 'S', kind: 'combo', power: 180, range: 3.8, ct: 28, hits: 5, gap: 0.17, kb: 9, desc: '草木をまとって5連撃' });
+M({ id: 'gra_20', name: 'ワールドツリーストライク', type: 'grass', cat: 'phys', rank: 'SS', kind: 'slam', power: 390, range: 9, ct: 42, jump: 16, kb: 12, desc: '跳び上がって草木の衝撃波を叩きつける' });
+M({ id: 'gra_21', name: 'はっぱカッター', type: 'grass', cat: 'spec', rank: 'C', kind: 'bolt', power: 38, range: 20, ct: 3, speed: 15, radius: 1.2, aoe: 2.1, size: 0.9, kb: 8, desc: '草木の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gra_22', name: 'マジカルリーフ', type: 'grass', cat: 'spec', rank: 'C', kind: 'bolt', power: 43, range: 20, ct: 4, speed: 20, kb: 5, desc: '草木の弾を高速で飛ばす' });
+M({ id: 'gra_23', name: 'メガドレイン', type: 'grass', cat: 'spec', rank: 'C', kind: 'beam', power: 49, range: 22, ct: 4, width: 1.4, windup: 0.2, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_24', name: 'ポレンシャワー', type: 'grass', cat: 'spec', rank: 'C', kind: 'barrage', power: 44, range: 18, ct: 5, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '草木の弾を5連射' });
+M({ id: 'gra_25', name: 'りんごさん', type: 'grass', cat: 'spec', rank: 'B', kind: 'barrage', power: 55, range: 19, ct: 7, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '草木の弾を5連射' });
+M({ id: 'gra_26', name: 'ギガドレイン', type: 'grass', cat: 'spec', rank: 'B', kind: 'beam', power: 67, range: 24, ct: 7, width: 1.4, windup: 0.3, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_27', name: 'ヴァインパルス', type: 'grass', cat: 'spec', rank: 'B', kind: 'beam', power: 64, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '草木の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gra_28', name: 'フラワービーム', type: 'grass', cat: 'spec', rank: 'B', kind: 'beam', power: 75, range: 24, ct: 8, width: 1.5, windup: 0.3, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_29', name: 'エナジーボール', type: 'grass', cat: 'spec', rank: 'B', kind: 'homing', power: 65, range: 23, ct: 8, n: 3, speed: 14, turn: 3.5, desc: '敵を追う草木の魔力球を3発' });
+M({ id: 'gra_30', name: 'グリーンレーザー', type: 'grass', cat: 'spec', rank: 'B', kind: 'beam', power: 83, range: 24, ct: 9, width: 1.5, windup: 0.3, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_31', name: 'スポアバースト', type: 'grass', cat: 'spec', rank: 'B', kind: 'bolt', power: 87, range: 22, ct: 9, speed: 16, radius: 1.2, aoe: 2.7, size: 0.9, kb: 8, desc: '草木の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gra_32', name: 'スイカばくだん', type: 'grass', cat: 'spec', rank: 'A', kind: 'bolt', power: 101, range: 24, ct: 12, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '草木の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gra_33', name: 'いにしえのもり', type: 'grass', cat: 'spec', rank: 'A', kind: 'barrage', power: 90, range: 21, ct: 13, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '草木の弾を5連射' });
+M({ id: 'gra_34', name: 'ナチュラルウェイブ', type: 'grass', cat: 'spec', rank: 'A', kind: 'beam', power: 116, range: 26, ct: 14, width: 1.6, windup: 0.3, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_35', name: 'ブロッサムストーム', type: 'grass', cat: 'spec', rank: 'A', kind: 'barrage', power: 99, range: 21, ct: 16, shots: 6, gap: 0.12, speed: 22, spread: 0.06, desc: '草木の弾を6連射' });
+M({ id: 'gra_36', name: 'リーフストーム', type: 'grass', cat: 'spec', rank: 'A', kind: 'barrage', power: 105, range: 21, ct: 17, shots: 6, gap: 0.12, speed: 22, spread: 0.06, desc: '草木の弾を6連射' });
+M({ id: 'gra_37', name: 'ソーラービーム', type: 'grass', cat: 'spec', rank: 'S', kind: 'beam', power: 148, range: 28, ct: 22, width: 1.6, windup: 0.4, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_38', name: 'ハードプラント', type: 'grass', cat: 'spec', rank: 'S', kind: 'beam', power: 180, range: 28, ct: 25, width: 1.7, windup: 0.4, kb: 5, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_39', name: 'エメラルドノヴァ', type: 'grass', cat: 'spec', rank: 'S', kind: 'bolt', power: 212, range: 26, ct: 28, speed: 18, radius: 1.2, aoe: 3.4, size: 0.9, kb: 8, desc: '草木の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gra_40', name: 'ユグドラシルレイ', type: 'grass', cat: 'spec', rank: 'SS', kind: 'beam', power: 390, range: 34, ct: 42, width: 2.6, windup: 0.8, kb: 5, pierce: true, desc: '草木の光線を一直線に発射' });
+M({ id: 'gra_41', name: 'カモフラージュ', type: 'grass', cat: 'support', rank: 'C', kind: 'buff', power: 29, range: 0, ct: 3, dur: 7.3, buffs: { def: 1.2 }, desc: '草木の加護で防御が一時的に上がる' });
+M({ id: 'gra_42', name: 'パラサイトシード', type: 'grass', cat: 'atkMagic', rank: 'C', kind: 'zone', power: 38, range: 18, ct: 5, radius: 3.6, dur: 5, tick: 0.5, desc: '草木の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'gra_43', name: 'スリープミスト', type: 'grass', cat: 'support', rank: 'B', kind: 'freeze', power: 40, range: 14, ct: 7, dur: 3.8, maxTargets: 2, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'gra_44', name: 'ルートスラスト', type: 'grass', cat: 'atkMagic', rank: 'B', kind: 'skyfall', power: 87, range: 25, ct: 9, radius: 4.4, delay: 0.9, kb: 8, desc: '狙った地点に草木を降らせる' });
+M({ id: 'gra_45', name: 'ソーンエリア', type: 'grass', cat: 'atkMagic', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 12, radius: 4.3, dur: 6.4, tick: 0.5, desc: '草木の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'gra_46', name: 'スポアボム', type: 'grass', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 116, range: 27, ct: 14, radius: 4.6, delay: 0.9, kb: 8, desc: '狙った地点に草木を降らせる' });
+M({ id: 'gra_47', name: 'フォトシンセシス', type: 'grass', cat: 'support', rank: 'A', kind: 'healZone', power: 159, range: 4.1, ct: 17, radius: 4.3, dur: 6.6, tick: 0.6, desc: '草木の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'gra_48', name: 'ドレインフィールド', type: 'grass', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, desc: '草木の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'gra_49', name: 'つるの檻', type: 'grass', cat: 'support', rank: 'S', kind: 'freeze', power: 60, range: 14, ct: 28, dur: 5.2, maxTargets: 3, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'gra_50', name: 'トレントサモン', type: 'grass', cat: 'support', rank: 'SS', kind: 'summon', power: 360, range: 20, ct: 42, n: 5, dur: 20, desc: '使い魔を5体召喚して敵を追わせる' });
+
+// ======================== moves/05_electric.js ========================
+/* =====================================================================
+ * でんき (electric) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'ele_01', name: 'スパーク', type: 'electric', cat: 'phys', rank: 'C', kind: 'combo', power: 35, range: 3.4, ct: 3, hits: 4, gap: 0.18, kb: 6, desc: '雷をまとって4連撃' });
+M({ id: 'ele_02', name: 'かみなりのキバ', type: 'electric', cat: 'phys', rank: 'C', kind: 'combo', power: 43, range: 3.3, ct: 4, hits: 3, gap: 0.19, kb: 6, desc: '雷をまとって3連撃' });
+M({ id: 'ele_03', name: 'かみなりパンチ', type: 'electric', cat: 'phys', rank: 'C', kind: 'combo', power: 49, range: 3.3, ct: 4, hits: 3, gap: 0.19, kb: 6, desc: '雷をまとって3連撃' });
+M({ id: 'ele_04', name: 'びりびりちくちく', type: 'electric', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_05', name: 'エレキスラッシュ', type: 'electric', cat: 'phys', rank: 'B', kind: 'combo', power: 63, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '雷をまとって3連撃' });
+M({ id: 'ele_06', name: 'ショックナックル', type: 'electric', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '雷をまとって3連撃' });
+M({ id: 'ele_07', name: 'チャージキック', type: 'electric', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 71, range: 5.9, ct: 8, dash: 14.2, kb: 7, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_08', name: 'ジグザグストライク', type: 'electric', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 75, range: 8, ct: 8, dash: 17.8, windup: 0.18, kb: 7, desc: '雷の速さで長距離を突き抜ける' });
+M({ id: 'ele_09', name: 'サンダークロー', type: 'electric', cat: 'phys', rank: 'B', kind: 'combo', power: 79, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '雷をまとって3連撃' });
+M({ id: 'ele_10', name: 'ボルトラッシュ', type: 'electric', cat: 'phys', rank: 'B', kind: 'combo', power: 83, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '雷をまとって3連撃' });
+M({ id: 'ele_11', name: 'アークブレイド', type: 'electric', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 87, range: 6.5, ct: 9, dash: 15.6, kb: 7, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_12', name: 'ワイルドボルト', type: 'electric', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 101, range: 6.1, ct: 12, dash: 14.4, kb: 8, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_13', name: 'プラズマフィスト', type: 'electric', cat: 'phys', rank: 'A', kind: 'combo', power: 108, range: 3.5, ct: 13, hits: 3, gap: 0.19, kb: 8, desc: '雷をまとって3連撃' });
+M({ id: 'ele_14', name: 'ライトニングスピア', type: 'electric', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 8.4, ct: 14, dash: 18.6, windup: 0.18, kb: 8, desc: '雷の速さで長距離を突き抜ける' });
+M({ id: 'ele_15', name: 'サンダーダイブ', type: 'electric', cat: 'phys', rank: 'A', kind: 'slam', power: 124, range: 6, ct: 16, jump: 13.4, kb: 10, desc: '跳び上がって雷の衝撃波を叩きつける' });
+M({ id: 'ele_16', name: 'オーバーロード突進', type: 'electric', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 131, range: 7, ct: 17, dash: 16.6, kb: 8, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_17', name: 'らいげき', type: 'electric', cat: 'phys', rank: 'S', kind: 'combo', power: 137, range: 3.7, ct: 22, hits: 4, gap: 0.18, kb: 9, desc: '雷をまとって4連撃' });
+M({ id: 'ele_18', name: 'ボルテッカー', type: 'electric', cat: 'phys', rank: 'S', kind: 'combo', power: 166, range: 3.7, ct: 25, hits: 4, gap: 0.18, kb: 9, desc: '雷をまとって4連撃' });
+M({ id: 'ele_19', name: 'レールガンタックル', type: 'electric', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 7.4, ct: 28, dash: 17.6, kb: 9, desc: '雷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ele_20', name: 'ライジン斬り', type: 'electric', cat: 'phys', rank: 'SS', kind: 'dashSlash', power: 390, range: 9.1, ct: 42, dash: 20.2, windup: 0.18, kb: 10, desc: '雷の速さで長距離を突き抜ける' });
+M({ id: 'ele_21', name: 'でんきショック', type: 'electric', cat: 'spec', rank: 'C', kind: 'homing', power: 31, range: 22, ct: 3, n: 3, speed: 13, turn: 3.5, desc: '敵を追う雷の魔力球を3発' });
+M({ id: 'ele_22', name: 'エレキネット', type: 'electric', cat: 'spec', rank: 'C', kind: 'homing', power: 35, range: 22, ct: 4, n: 3, speed: 13, turn: 3.5, desc: '敵を追う雷の魔力球を3発' });
+M({ id: 'ele_23', name: 'パラボラチャージ', type: 'electric', cat: 'spec', rank: 'C', kind: 'barrage', power: 44, range: 18, ct: 4, shots: 4, gap: 0.12, speed: 22, spread: 0.06, desc: '雷の弾を4連射' });
+M({ id: 'ele_24', name: 'エレキボール', type: 'electric', cat: 'spec', rank: 'C', kind: 'homing', power: 45, range: 22, ct: 5, n: 3, speed: 13, turn: 3.5, desc: '敵を追う雷の魔力球を3発' });
+M({ id: 'ele_25', name: 'ボルトチェンジ', type: 'electric', cat: 'spec', rank: 'B', kind: 'beam', power: 63, range: 24, ct: 7, width: 1.4, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_26', name: 'テスラコイル弾', type: 'electric', cat: 'spec', rank: 'B', kind: 'barrage', power: 55, range: 19, ct: 7, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '雷の弾を5連射' });
+M({ id: 'ele_27', name: 'ほうでん', type: 'electric', cat: 'spec', rank: 'B', kind: 'bolt', power: 71, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '雷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ele_28', name: 'インパルスウェーブ', type: 'electric', cat: 'spec', rank: 'B', kind: 'beam', power: 68, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '雷の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ele_29', name: '10まんボルト', type: 'electric', cat: 'spec', rank: 'B', kind: 'beam', power: 79, range: 24, ct: 8, width: 1.5, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_30', name: 'ライトニングボルト', type: 'electric', cat: 'spec', rank: 'B', kind: 'beam', power: 83, range: 24, ct: 9, width: 1.5, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_31', name: 'アークレーザー', type: 'electric', cat: 'spec', rank: 'B', kind: 'beam', power: 87, range: 24, ct: 9, width: 1.6, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_32', name: 'プラズマビーム', type: 'electric', cat: 'spec', rank: 'A', kind: 'beam', power: 101, range: 26, ct: 12, width: 1.5, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_33', name: 'ボルトノヴァ', type: 'electric', cat: 'spec', rank: 'A', kind: 'bolt', power: 108, range: 24, ct: 13, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '雷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ele_34', name: 'サンダーストーム', type: 'electric', cat: 'spec', rank: 'A', kind: 'barrage', power: 93, range: 21, ct: 14, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '雷の弾を5連射' });
+M({ id: 'ele_35', name: 'かみなり', type: 'electric', cat: 'spec', rank: 'A', kind: 'beam', power: 124, range: 26, ct: 16, width: 1.6, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_36', name: 'らいめい', type: 'electric', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 23, kb: 5, desc: '雷の弾を高速で飛ばす' });
+M({ id: 'ele_37', name: 'でんじほう', type: 'electric', cat: 'spec', rank: 'S', kind: 'bolt', power: 148, range: 26, ct: 22, speed: 18, radius: 1.2, aoe: 3.1, size: 0.9, kb: 8, desc: '雷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ele_38', name: 'レールガン', type: 'electric', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 24.5, kb: 5, desc: '雷の弾を高速で飛ばす' });
+M({ id: 'ele_39', name: 'ゼウスキャノン', type: 'electric', cat: 'spec', rank: 'S', kind: 'bolt', power: 212, range: 26, ct: 28, speed: 18, radius: 1.2, aoe: 3.4, size: 0.9, kb: 8, desc: '雷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ele_40', name: 'ギガボルトレイ', type: 'electric', cat: 'spec', rank: 'SS', kind: 'beam', power: 390, range: 34, ct: 42, width: 2.6, windup: 0.8, kb: 5, pierce: true, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_41', name: 'ボルトチャージ', type: 'electric', cat: 'support', rank: 'C', kind: 'buff', power: 29, range: 0, ct: 3, dur: 7.3, buffs: { atk: 1.2, spa: 1.2 }, desc: '雷の加護で攻撃・特攻が一時的に上がる' });
+M({ id: 'ele_42', name: 'マグネットジャマー', type: 'electric', cat: 'support', rank: 'C', kind: 'freeze', power: 30, range: 14, ct: 5, dur: 3, maxTargets: 2, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'ele_43', name: 'エレキフィールド', type: 'electric', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 55, range: 18, ct: 7, radius: 3.8, dur: 5.7, tick: 0.5, desc: '雷の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'ele_44', name: 'スパークトラップ', type: 'electric', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 61, range: 18, ct: 9, radius: 4.1, dur: 5.7, tick: 0.5, desc: '雷の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'ele_45', name: 'サンダーステップ', type: 'electric', cat: 'support', rank: 'A', kind: 'warp', power: 60, range: 18, ct: 12, strike: 60, strikeRange: 3.5, desc: '長距離ワープし、到着と同時に斬撃' });
+M({ id: 'ele_46', name: 'サンダーチェイン', type: 'electric', cat: 'atkMagic', rank: 'A', kind: 'homing', power: 90, range: 25, ct: 14, n: 4, speed: 15, turn: 3.5, desc: '敵を追う雷の魔力球を4発' });
+M({ id: 'ele_47', name: 'レールパルス', type: 'electric', cat: 'atkMagic', rank: 'A', kind: 'beam', power: 131, range: 26, ct: 17, width: 1.7, windup: 0.3, kb: 5, desc: '雷の光線を一直線に発射' });
+M({ id: 'ele_48', name: 'スタティックバースト', type: 'electric', cat: 'atkMagic', rank: 'S', kind: 'skyfall', power: 148, range: 28, ct: 22, radius: 4.9, delay: 0.9, kb: 8, desc: '狙った地点に雷を降らせる' });
+M({ id: 'ele_49', name: 'テスラタワー', type: 'electric', cat: 'support', rank: 'S', kind: 'summon', power: 261, range: 20, ct: 28, n: 4, dur: 18, desc: '使い魔を4体召喚して敵を追わせる' });
+M({ id: 'ele_50', name: 'オーバークロック', type: 'electric', cat: 'support', rank: 'SS', kind: 'buff', power: 216, range: 0, ct: 42, dur: 14, buffs: { all: 1.7 }, desc: '雷の加護で全能力が一時的に上がる' });
+
+// ======================== moves/06_ice.js ========================
+/* =====================================================================
+ * こおり (ice) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'ice_01', name: 'こおりのつぶて', type: 'ice', cat: 'phys', rank: 'C', kind: 'combo', power: 35, range: 3.4, ct: 3, hits: 4, gap: 0.18, kb: 6, desc: '氷をまとって4連撃' });
+M({ id: 'ice_02', name: 'こおりのキバ', type: 'ice', cat: 'phys', rank: 'C', kind: 'combo', power: 43, range: 3.2, ct: 4, hits: 2, gap: 0.2, kb: 6, desc: '氷をまとって2連撃' });
+M({ id: 'ice_03', name: 'つららばり', type: 'ice', cat: 'phys', rank: 'C', kind: 'combo', power: 45, range: 3.4, ct: 4, hits: 4, gap: 0.18, kb: 6, desc: '氷をまとって4連撃' });
+M({ id: 'ice_04', name: 'フロストアロー', type: 'ice', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_05', name: 'しもやけのて', type: 'ice', cat: 'phys', rank: 'B', kind: 'combo', power: 63, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '氷をまとって3連撃' });
+M({ id: 'ice_06', name: 'れいとうパンチ', type: 'ice', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '氷をまとって3連撃' });
+M({ id: 'ice_07', name: 'ゆきなだれ', type: 'ice', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 71, range: 5.9, ct: 8, dash: 14.2, kb: 7, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_08', name: 'アイススピナー', type: 'ice', cat: 'phys', rank: 'B', kind: 'combo', power: 75, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '氷をまとって3連撃' });
+M({ id: 'ice_09', name: 'しもばしら', type: 'ice', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 79, range: 6.2, ct: 8, dash: 14.8, kb: 7, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_10', name: 'ひょうがのツメ', type: 'ice', cat: 'phys', rank: 'B', kind: 'combo', power: 70, range: 3.6, ct: 9, hits: 5, gap: 0.17, kb: 7, desc: '氷をまとって5連撃' });
+M({ id: 'ice_11', name: '氷剣スラッシュ', type: 'ice', cat: 'phys', rank: 'B', kind: 'combo', power: 87, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '氷をまとって3連撃' });
+M({ id: 'ice_12', name: 'つららおとし', type: 'ice', cat: 'phys', rank: 'A', kind: 'slam', power: 101, range: 5.6, ct: 12, jump: 13.4, kb: 10, desc: '跳び上がって氷の衝撃波を叩きつける' });
+M({ id: 'ice_13', name: 'トリプルアクセル', type: 'ice', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 108, range: 6.3, ct: 13, dash: 15, kb: 8, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_14', name: 'アイスランス', type: 'ice', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 8.4, ct: 14, dash: 18.6, windup: 0.18, kb: 8, desc: '氷の速さで長距離を突き抜ける' });
+M({ id: 'ice_15', name: 'クリスタルブレイド', type: 'ice', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 124, range: 6.7, ct: 16, dash: 16, kb: 8, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_16', name: 'アイスハンマー', type: 'ice', cat: 'phys', rank: 'A', kind: 'slam', power: 131, range: 6.2, ct: 17, jump: 13.4, kb: 10, desc: '跳び上がって氷の衝撃波を叩きつける' });
+M({ id: 'ice_17', name: 'ひょうざんおとし', type: 'ice', cat: 'phys', rank: 'S', kind: 'slam', power: 148, range: 6.1, ct: 22, jump: 14.1, kb: 11, desc: '跳び上がって氷の衝撃波を叩きつける' });
+M({ id: 'ice_18', name: 'グレイシャースマッシュ', type: 'ice', cat: 'phys', rank: 'S', kind: 'slam', power: 180, range: 6.4, ct: 25, jump: 14.1, kb: 11, desc: '跳び上がって氷の衝撃波を叩きつける' });
+M({ id: 'ice_19', name: 'こおりのとっしん', type: 'ice', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 7.4, ct: 28, dash: 17.6, kb: 9, desc: '氷をまとって一気に踏み込み斬りつける' });
+M({ id: 'ice_20', name: 'ゼロスラスト', type: 'ice', cat: 'phys', rank: 'SS', kind: 'dashSlash', power: 390, range: 9.1, ct: 42, dash: 20.2, windup: 0.18, kb: 10, desc: '氷の速さで長距離を突き抜ける' });
+M({ id: 'ice_21', name: 'こなゆき', type: 'ice', cat: 'spec', rank: 'C', kind: 'bolt', power: 38, range: 20, ct: 3, speed: 15, radius: 1.2, aoe: 2.1, size: 0.9, kb: 8, desc: '氷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ice_22', name: 'こごえるかぜ', type: 'ice', cat: 'spec', rank: 'C', kind: 'beam', power: 39, range: 24, ct: 4, width: 2.1, windup: 0.4, pierce: true, kb: 7, desc: '氷の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ice_23', name: 'こおりのいぶき', type: 'ice', cat: 'spec', rank: 'C', kind: 'beam', power: 44, range: 24, ct: 4, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '氷の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ice_24', name: 'オーロラビーム', type: 'ice', cat: 'spec', rank: 'C', kind: 'beam', power: 54, range: 22, ct: 5, width: 1.5, windup: 0.2, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_25', name: 'チルパルス', type: 'ice', cat: 'spec', rank: 'B', kind: 'beam', power: 57, range: 26, ct: 7, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '氷の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ice_26', name: 'フリーズドライ', type: 'ice', cat: 'spec', rank: 'B', kind: 'bolt', power: 67, range: 22, ct: 7, speed: 21.5, kb: 5, desc: '氷の弾を高速で飛ばす' });
+M({ id: 'ice_27', name: 'アイシクルレイ', type: 'ice', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 24, ct: 8, width: 1.4, windup: 0.3, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_28', name: 'クリスタルシャワー', type: 'ice', cat: 'spec', rank: 'B', kind: 'barrage', power: 60, range: 19, ct: 8, shots: 6, gap: 0.12, speed: 22, spread: 0.06, desc: '氷の弾を6連射' });
+M({ id: 'ice_29', name: 'コールドウェーブ', type: 'ice', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '氷の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ice_30', name: 'ダイヤモンドダスト', type: 'ice', cat: 'spec', rank: 'B', kind: 'barrage', power: 75, range: 19, ct: 9, shots: 4, gap: 0.12, speed: 22, spread: 0.06, desc: '氷の弾を4連射' });
+M({ id: 'ice_31', name: 'れいとうビーム', type: 'ice', cat: 'spec', rank: 'B', kind: 'beam', power: 87, range: 24, ct: 9, width: 1.6, windup: 0.3, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_32', name: 'アイスボール', type: 'ice', cat: 'spec', rank: 'A', kind: 'homing', power: 90, range: 25, ct: 12, n: 3, speed: 15, turn: 3.5, desc: '敵を追う氷の魔力球を3発' });
+M({ id: 'ice_33', name: 'めいかいのふぶき', type: 'ice', cat: 'spec', rank: 'A', kind: 'beam', power: 108, range: 26, ct: 13, width: 1.5, windup: 0.3, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_34', name: 'フロストノヴァ', type: 'ice', cat: 'spec', rank: 'A', kind: 'bolt', power: 116, range: 24, ct: 14, speed: 17, radius: 1.2, aoe: 2.9, size: 0.9, kb: 8, desc: '氷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ice_35', name: 'グレイシャービーム', type: 'ice', cat: 'spec', rank: 'A', kind: 'beam', power: 124, range: 26, ct: 16, width: 1.6, windup: 0.3, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_36', name: 'ふぶき', type: 'ice', cat: 'spec', rank: 'A', kind: 'beam', power: 131, range: 26, ct: 17, width: 1.7, windup: 0.3, kb: 5, desc: '氷の光線を一直線に発射' });
+M({ id: 'ice_37', name: 'スノーストーム', type: 'ice', cat: 'spec', rank: 'S', kind: 'barrage', power: 130, range: 22, ct: 22, shots: 7, gap: 0.12, speed: 22, spread: 0.06, desc: '氷の弾を7連射' });
+M({ id: 'ice_38', name: 'ブリザードキャノン', type: 'ice', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 18, radius: 1.2, aoe: 3.2, size: 0.9, kb: 8, desc: '氷の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ice_39', name: 'アブソリュートゼロ', type: 'ice', cat: 'spec', rank: 'S', kind: 'barrage', power: 169, range: 22, ct: 28, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '氷の弾を5連射' });
+M({ id: 'ice_40', name: 'ぜったいれいど', type: 'ice', cat: 'spec', rank: 'SS', kind: 'ohko', power: 9999, range: 18, ct: 42, windup: 0.9, cone: 0.93, desc: '【一撃必殺】詠唱後、正面の敵を一撃で倒す。バリアで防げる（一撃必殺）' });
+M({ id: 'ice_41', name: 'アイスブリッジ', type: 'ice', cat: 'support', rank: 'C', kind: 'warp', power: 0, range: 12, ct: 3, desc: '視線方向へ瞬間移動(一瞬無敵)' });
+M({ id: 'ice_42', name: 'クリアミスト', type: 'ice', cat: 'support', rank: 'C', kind: 'healZone', power: 62, range: 3.5, ct: 5, radius: 3.5, dur: 5, tick: 0.6, desc: '氷の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'ice_43', name: 'スノーフィールド', type: 'ice', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 55, range: 18, ct: 7, radius: 3.8, dur: 5.7, tick: 0.5, desc: '氷の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'ice_44', name: 'フローズンパス', type: 'ice', cat: 'support', rank: 'B', kind: 'freeze', power: 40, range: 14, ct: 9, dur: 3.8, maxTargets: 2, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'ice_45', name: 'フロストノヴァ', type: 'ice', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 101, range: 27, ct: 12, radius: 4.5, delay: 0.9, kb: 8, desc: '狙った地点に氷を降らせる' });
+M({ id: 'ice_46', name: 'オーロラベール', type: 'ice', cat: 'support', rank: 'A', kind: 'barrier', power: 145, range: 0, ct: 14, dur: 8.4, desc: '氷の障壁がダメージを吸収' });
+M({ id: 'ice_47', name: 'アイシクルドロップ', type: 'ice', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 131, range: 27, ct: 17, radius: 4.8, delay: 0.9, kb: 8, desc: '狙った地点に氷を降らせる' });
+M({ id: 'ice_48', name: 'ブリザードゾーン', type: 'ice', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, desc: '氷の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'ice_49', name: 'ゼログラシア', type: 'ice', cat: 'support', rank: 'S', kind: 'skyfall', power: 169, range: 28, ct: 28, radius: 5.1, delay: 0.9, rain: 5, kb: 8, desc: '氷の雨を降り注がせる' });
+M({ id: 'ice_50', name: '氷漬け', type: 'ice', cat: 'support', rank: 'SS', kind: 'freeze', power: 70, range: 14, ct: 42, dur: 6, maxTargets: 5, cone: 0.6, desc: '前方の敵を拘束して動きを封じる（フリーズ）' });
+
+// ======================== moves/07_rock.js ========================
+/* =====================================================================
+ * いわ (rock) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'roc_01', name: 'アクセルロック', type: 'rock', cat: 'phys', rank: 'C', kind: 'combo', power: 38, range: 3.3, ct: 3, hits: 3, gap: 0.19, kb: 6, desc: '岩をまとって3連撃' });
+M({ id: 'roc_02', name: 'いわおとし', type: 'rock', cat: 'phys', rank: 'C', kind: 'slam', power: 43, range: 4.8, ct: 4, jump: 12, kb: 8, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_03', name: 'うちおとす', type: 'rock', cat: 'phys', rank: 'C', kind: 'combo', power: 45, range: 3.4, ct: 4, hits: 4, gap: 0.18, kb: 6, desc: '岩をまとって4連撃' });
+M({ id: 'roc_04', name: 'ロックブラスト', type: 'rock', cat: 'phys', rank: 'C', kind: 'combo', power: 50, range: 3.4, ct: 5, hits: 4, gap: 0.18, kb: 6, desc: '岩をまとって4連撃' });
+M({ id: 'roc_05', name: 'しおづけ', type: 'rock', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 63, range: 5.6, ct: 7, dash: 13.4, kb: 7, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_06', name: 'がんせきふうじ', type: 'rock', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 67, range: 5.8, ct: 7, dash: 13.8, kb: 7, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_07', name: 'がんせきアックス', type: 'rock', cat: 'phys', rank: 'B', kind: 'slam', power: 71, range: 5.3, ct: 8, jump: 12.7, kb: 9, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_08', name: 'いわなだれ', type: 'rock', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 75, range: 6.1, ct: 8, dash: 14.5, kb: 7, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_09', name: 'すいしょうのやり', type: 'rock', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 79, range: 6.2, ct: 8, dash: 14.8, kb: 7, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_10', name: 'いわのツノ', type: 'rock', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 83, range: 6.4, ct: 9, dash: 15.2, kb: 7, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_11', name: 'いわくだきパンチ', type: 'rock', cat: 'phys', rank: 'B', kind: 'combo', power: 87, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '岩をまとって3連撃' });
+M({ id: 'roc_12', name: 'おおいわころがし', type: 'rock', cat: 'phys', rank: 'A', kind: 'slam', power: 101, range: 5.6, ct: 12, jump: 13.4, kb: 10, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_13', name: 'らくせき', type: 'rock', cat: 'phys', rank: 'A', kind: 'slam', power: 108, range: 5.8, ct: 13, jump: 13.4, kb: 10, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_14', name: 'たたりいし', type: 'rock', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 6.5, ct: 14, dash: 15.5, kb: 8, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_15', name: 'ストーンエッジ', type: 'rock', cat: 'phys', rank: 'A', kind: 'combo', power: 114, range: 3.6, ct: 16, hits: 4, gap: 0.18, kb: 8, desc: '岩をまとって4連撃' });
+M({ id: 'roc_16', name: 'ダイヤストーム', type: 'rock', cat: 'phys', rank: 'A', kind: 'combo', power: 131, range: 3.5, ct: 17, hits: 3, gap: 0.19, kb: 8, desc: '岩をまとって3連撃' });
+M({ id: 'roc_17', name: 'クエイクスマッシュ', type: 'rock', cat: 'phys', rank: 'S', kind: 'slam', power: 148, range: 6.1, ct: 22, jump: 14.1, kb: 11, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_18', name: 'もろはのずつき', type: 'rock', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 180, range: 6.9, ct: 25, dash: 16.5, kb: 9, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_19', name: 'がんせきほう', type: 'rock', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 7.4, ct: 28, dash: 17.6, kb: 9, desc: '岩をまとって一気に踏み込み斬りつける' });
+M({ id: 'roc_20', name: 'タイタンハンマー', type: 'rock', cat: 'phys', rank: 'SS', kind: 'slam', power: 390, range: 9, ct: 42, jump: 16, kb: 12, desc: '跳び上がって岩の衝撃波を叩きつける' });
+M({ id: 'roc_21', name: 'げんしのちから', type: 'rock', cat: 'spec', rank: 'C', kind: 'homing', power: 34, range: 22, ct: 3, n: 2, speed: 13, turn: 3.5, desc: '敵を追う岩の魔力球を2発' });
+M({ id: 'roc_22', name: 'サンドブラスト', type: 'rock', cat: 'spec', rank: 'C', kind: 'bolt', power: 43, range: 20, ct: 4, speed: 15, radius: 1.2, aoe: 2.2, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_23', name: 'クォーツレーザー', type: 'rock', cat: 'spec', rank: 'C', kind: 'beam', power: 49, range: 22, ct: 4, width: 1.4, windup: 0.2, kb: 5, desc: '岩の光線を一直線に発射' });
+M({ id: 'roc_24', name: 'ストーンシャワー', type: 'rock', cat: 'spec', rank: 'C', kind: 'barrage', power: 44, range: 18, ct: 5, shots: 6, gap: 0.12, speed: 22, spread: 0.06, desc: '岩の弾を6連射' });
+M({ id: 'roc_25', name: 'ジオパルス', type: 'rock', cat: 'spec', rank: 'B', kind: 'beam', power: 57, range: 26, ct: 7, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '岩の波動で一直線の敵をまとめて貫く' });
+M({ id: 'roc_26', name: 'パワージェム', type: 'rock', cat: 'spec', rank: 'B', kind: 'bolt', power: 67, range: 22, ct: 7, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_27', name: 'マグマストーン弾', type: 'rock', cat: 'spec', rank: 'B', kind: 'bolt', power: 71, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_28', name: 'クリスタルビーム', type: 'rock', cat: 'spec', rank: 'B', kind: 'beam', power: 75, range: 24, ct: 8, width: 1.5, windup: 0.3, kb: 5, desc: '岩の光線を一直線に発射' });
+M({ id: 'roc_29', name: 'サファイアショット', type: 'rock', cat: 'spec', rank: 'B', kind: 'barrage', power: 71, range: 19, ct: 8, shots: 4, gap: 0.12, speed: 22, spread: 0.06, desc: '岩の弾を4連射' });
+M({ id: 'roc_30', name: 'ルビーレイ', type: 'rock', cat: 'spec', rank: 'B', kind: 'beam', power: 83, range: 24, ct: 9, width: 1.5, windup: 0.3, kb: 5, desc: '岩の光線を一直線に発射' });
+M({ id: 'roc_31', name: 'エメラルドバースト', type: 'rock', cat: 'spec', rank: 'B', kind: 'bolt', power: 87, range: 22, ct: 9, speed: 16, radius: 1.2, aoe: 2.7, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_32', name: 'アースウェーブ', type: 'rock', cat: 'spec', rank: 'A', kind: 'beam', power: 91, range: 28, ct: 12, width: 2.3, windup: 0.5, pierce: true, kb: 7, desc: '岩の波動で一直線の敵をまとめて貫く' });
+M({ id: 'roc_33', name: 'グラナイトノヴァ', type: 'rock', cat: 'spec', rank: 'A', kind: 'bolt', power: 108, range: 24, ct: 13, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_34', name: 'オニキスビーム', type: 'rock', cat: 'spec', rank: 'A', kind: 'beam', power: 116, range: 26, ct: 14, width: 1.6, windup: 0.3, kb: 5, desc: '岩の光線を一直線に発射' });
+M({ id: 'roc_35', name: 'メテオビーム', type: 'rock', cat: 'spec', rank: 'A', kind: 'beam', power: 124, range: 26, ct: 16, width: 1.6, windup: 0.3, kb: 5, desc: '岩の光線を一直線に発射' });
+M({ id: 'roc_36', name: 'アステロイド', type: 'rock', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_37', name: 'テラキャノン', type: 'rock', cat: 'spec', rank: 'S', kind: 'bolt', power: 148, range: 26, ct: 22, speed: 18, radius: 1.2, aoe: 3.1, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_38', name: 'モノリスインパクト', type: 'rock', cat: 'spec', rank: 'S', kind: 'bolt', power: 180, range: 26, ct: 25, speed: 18, radius: 1.2, aoe: 3.2, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_39', name: 'スターフォール', type: 'rock', cat: 'spec', rank: 'S', kind: 'bolt', power: 212, range: 26, ct: 28, speed: 18, radius: 1.2, aoe: 3.4, size: 0.9, kb: 8, desc: '岩の弾を飛ばし、着弾点で爆発' });
+M({ id: 'roc_40', name: 'ギガメテオ', type: 'rock', cat: 'spec', rank: 'SS', kind: 'ohko', power: 9999, range: 18, ct: 42, windup: 0.9, cone: 0.93, desc: '【一撃必殺】詠唱後、正面の敵を一撃で倒す。バリアで防げる（一撃必殺級）' });
+M({ id: 'roc_41', name: 'メテオジャンプ', type: 'rock', cat: 'support', rank: 'C', kind: 'warp', power: 0, range: 12, ct: 3, desc: '視線方向へ瞬間移動(一瞬無敵)' });
+M({ id: 'roc_42', name: 'ロックウォール', type: 'rock', cat: 'support', rank: 'C', kind: 'barrier', power: 62, range: 0, ct: 5, dur: 6, desc: '岩の障壁がダメージを吸収' });
+M({ id: 'roc_43', name: 'サンドストーム', type: 'rock', cat: 'atkMagic', rank: 'B', kind: 'zone', power: 55, range: 18, ct: 7, radius: 3.8, dur: 5.7, tick: 0.5, desc: '岩の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'roc_44', name: 'スタンレジスト', type: 'rock', cat: 'support', rank: 'B', kind: 'barrier', power: 100, range: 0, ct: 9, dur: 7.2, desc: '岩の障壁がダメージを吸収' });
+M({ id: 'roc_45', name: 'サンドトラップ', type: 'rock', cat: 'support', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 12, radius: 4.3, dur: 6.4, tick: 0.5, pull: 3.6, desc: '岩の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'roc_46', name: 'スパイクフィールド', type: 'rock', cat: 'atkMagic', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 14, radius: 4.4, dur: 6.4, tick: 0.5, desc: '岩の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'roc_47', name: 'グラビティクラッシュ', type: 'rock', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 131, range: 27, ct: 17, radius: 4.8, delay: 0.9, kb: 8, desc: '狙った地点に岩を降らせる' });
+M({ id: 'roc_48', name: 'ボーダータックル', type: 'rock', cat: 'support', rank: 'S', kind: 'warp', power: 70, range: 20, ct: 22, strike: 89, strikeRange: 3.5, desc: '長距離ワープし、到着と同時に斬撃' });
+M({ id: 'roc_49', name: 'アースクエイク陣', type: 'rock', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 148, range: 18, ct: 28, radius: 5.1, dur: 7.1, tick: 0.5, desc: '岩の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'roc_50', name: 'ケイブゴーレム召喚', type: 'rock', cat: 'support', rank: 'SS', kind: 'summon', power: 360, range: 20, ct: 42, n: 5, dur: 20, desc: '使い魔を5体召喚して敵を追わせる' });
+
+// ======================== moves/08_steel.js ========================
+/* =====================================================================
+ * はがね (steel) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'ste_01', name: 'バレットパンチ', type: 'steel', cat: 'phys', rank: 'C', kind: 'combo', power: 38, range: 3.3, ct: 3, hits: 3, gap: 0.19, kb: 6, desc: '鋼をまとって3連撃' });
+M({ id: 'ste_02', name: 'メタルクロー', type: 'steel', cat: 'phys', rank: 'C', kind: 'combo', power: 43, range: 3.3, ct: 4, hits: 3, gap: 0.19, kb: 6, desc: '鋼をまとって3連撃' });
+M({ id: 'ste_03', name: 'やのあめ', type: 'steel', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 49, range: 5.8, ct: 4, dash: 13.8, kb: 6, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_04', name: 'スマートホーン', type: 'steel', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_05', name: 'はがねのキバ', type: 'steel', cat: 'phys', rank: 'B', kind: 'combo', power: 55, range: 3.6, ct: 7, hits: 5, gap: 0.17, kb: 7, desc: '鋼をまとって5連撃' });
+M({ id: 'ste_06', name: 'くさりがま', type: 'steel', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '鋼をまとって3連撃' });
+M({ id: 'ste_07', name: 'アイアンヘッド', type: 'steel', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 71, range: 5.9, ct: 8, dash: 14.2, kb: 7, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_08', name: 'アンカーショット', type: 'steel', cat: 'phys', rank: 'B', kind: 'combo', power: 69, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '鋼をまとって4連撃' });
+M({ id: 'ste_09', name: 'ボディプレス', type: 'steel', cat: 'phys', rank: 'B', kind: 'slam', power: 79, range: 5.5, ct: 8, jump: 12.7, kb: 9, desc: '跳び上がって鋼の衝撃波を叩きつける' });
+M({ id: 'ste_10', name: 'ジャンプぎり', type: 'steel', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 83, range: 6.4, ct: 9, dash: 15.2, kb: 7, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_11', name: 'クロスソード', type: 'steel', cat: 'phys', rank: 'B', kind: 'combo', power: 80, range: 3.5, ct: 9, hits: 4, gap: 0.18, kb: 7, desc: '鋼をまとって4連撃' });
+M({ id: 'ste_12', name: 'コメットパンチ', type: 'steel', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 101, range: 8.1, ct: 12, dash: 17.9, windup: 0.18, kb: 8, desc: '鋼の速さで長距離を突き抜ける' });
+M({ id: 'ste_13', name: 'ぼうれいのけん', type: 'steel', cat: 'phys', rank: 'A', kind: 'combo', power: 108, range: 3.5, ct: 13, hits: 3, gap: 0.19, kb: 8, desc: '鋼をまとって3連撃' });
+M({ id: 'ste_14', name: 'こがねのつの', type: 'steel', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 6.5, ct: 14, dash: 15.5, kb: 8, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_15', name: 'アイアンテール', type: 'steel', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 124, range: 6.7, ct: 16, dash: 16, kb: 8, desc: '鋼をまとって一気に踏み込み斬りつける' });
+M({ id: 'ste_16', name: 'ヘビーボンバー', type: 'steel', cat: 'phys', rank: 'A', kind: 'slam', power: 131, range: 6.2, ct: 17, jump: 13.4, kb: 10, desc: '跳び上がって鋼の衝撃波を叩きつける' });
+M({ id: 'ste_17', name: 'ダブルパンツァー', type: 'steel', cat: 'phys', rank: 'S', kind: 'combo', power: 130, range: 3.9, ct: 22, hits: 6, gap: 0.16, kb: 9, desc: '鋼をまとって6連撃' });
+M({ id: 'ste_18', name: 'ジャイロボール', type: 'steel', cat: 'phys', rank: 'S', kind: 'combo', power: 166, range: 3.7, ct: 25, hits: 4, gap: 0.18, kb: 9, desc: '鋼をまとって4連撃' });
+M({ id: 'ste_19', name: 'ギガブレード', type: 'steel', cat: 'phys', rank: 'S', kind: 'combo', power: 180, range: 3.8, ct: 28, hits: 5, gap: 0.17, kb: 9, desc: '鋼をまとって5連撃' });
+M({ id: 'ste_20', name: 'エクスカリバー', type: 'steel', cat: 'phys', rank: 'SS', kind: 'ohko', power: 9999, range: 18, ct: 42, windup: 0.9, cone: 0.93, desc: '【一撃必殺】詠唱後、正面の敵を一撃で倒す。バリアで防げる（一撃必殺級）' });
+M({ id: 'ste_21', name: 'マグネットボム', type: 'steel', cat: 'spec', rank: 'C', kind: 'bolt', power: 38, range: 20, ct: 3, speed: 15, radius: 1.2, aoe: 2.1, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_22', name: 'ミラーショット', type: 'steel', cat: 'spec', rank: 'C', kind: 'barrage', power: 35, range: 18, ct: 4, shots: 5, gap: 0.12, speed: 22, spread: 0.06, desc: '鋼の弾を5連射' });
+M({ id: 'ste_23', name: 'ギアショット', type: 'steel', cat: 'spec', rank: 'C', kind: 'barrage', power: 44, range: 18, ct: 4, shots: 4, gap: 0.12, speed: 22, spread: 0.06, desc: '鋼の弾を4連射' });
+M({ id: 'ste_24', name: 'クロムパルス', type: 'steel', cat: 'spec', rank: 'C', kind: 'beam', power: 49, range: 24, ct: 5, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '鋼の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ste_25', name: 'シルバーウェーブ', type: 'steel', cat: 'spec', rank: 'B', kind: 'beam', power: 57, range: 26, ct: 7, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '鋼の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ste_26', name: 'ラスターカノン', type: 'steel', cat: 'spec', rank: 'B', kind: 'bolt', power: 67, range: 22, ct: 7, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_27', name: 'スチールレーザー', type: 'steel', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 24, ct: 8, width: 1.4, windup: 0.3, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_28', name: 'アロイブラスト', type: 'steel', cat: 'spec', rank: 'B', kind: 'bolt', power: 75, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.6, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_29', name: 'メカニックビーム', type: 'steel', cat: 'spec', rank: 'B', kind: 'beam', power: 79, range: 24, ct: 8, width: 1.5, windup: 0.3, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_30', name: 'サイバーレイ', type: 'steel', cat: 'spec', rank: 'B', kind: 'beam', power: 83, range: 24, ct: 9, width: 1.5, windup: 0.3, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_31', name: 'プラズマソード波', type: 'steel', cat: 'spec', rank: 'B', kind: 'beam', power: 78, range: 26, ct: 9, width: 2.4, windup: 0.4, pierce: true, kb: 7, desc: '鋼の波動で一直線の敵をまとめて貫く' });
+M({ id: 'ste_32', name: 'こがねのほうじょう', type: 'steel', cat: 'spec', rank: 'A', kind: 'bolt', power: 101, range: 24, ct: 12, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_33', name: 'ゴールドノヴァ', type: 'steel', cat: 'spec', rank: 'A', kind: 'bolt', power: 108, range: 24, ct: 13, speed: 17, radius: 1.2, aoe: 2.8, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_34', name: 'リフレクトレーザー', type: 'steel', cat: 'spec', rank: 'A', kind: 'beam', power: 116, range: 26, ct: 14, width: 1.6, windup: 0.3, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_35', name: 'チタンキャノン', type: 'steel', cat: 'spec', rank: 'A', kind: 'bolt', power: 124, range: 24, ct: 16, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_36', name: 'メタルバースト', type: 'steel', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_37', name: 'レールスピア', type: 'steel', cat: 'spec', rank: 'S', kind: 'beam', power: 148, range: 28, ct: 22, width: 1.6, windup: 0.4, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_38', name: 'アイアンストーム', type: 'steel', cat: 'spec', rank: 'S', kind: 'barrage', power: 130, range: 22, ct: 25, shots: 7, gap: 0.12, speed: 22, spread: 0.06, desc: '鋼の弾を7連射' });
+M({ id: 'ste_39', name: 'てっていこうせん', type: 'steel', cat: 'spec', rank: 'S', kind: 'beam', power: 212, range: 28, ct: 28, width: 1.8, windup: 0.4, kb: 5, desc: '鋼の光線を一直線に発射' });
+M({ id: 'ste_40', name: 'オメガカノン', type: 'steel', cat: 'spec', rank: 'SS', kind: 'bolt', power: 390, range: 28, ct: 42, speed: 19, radius: 1.2, aoe: 6.5, size: 1.4, kb: 8, desc: '鋼の弾を飛ばし、着弾点で爆発' });
+M({ id: 'ste_41', name: 'メタルノイズ', type: 'steel', cat: 'support', rank: 'C', kind: 'freeze', power: 30, range: 14, ct: 3, dur: 3, maxTargets: 2, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'ste_42', name: 'リペルスラスト', type: 'steel', cat: 'atkMagic', rank: 'C', kind: 'homing', power: 49, range: 22, ct: 5, n: 2, speed: 13, turn: 3.5, desc: '敵を追う鋼の魔力球を2発' });
+M({ id: 'ste_43', name: 'イージスシールド', type: 'steel', cat: 'support', rank: 'B', kind: 'barrier', power: 80, range: 0, ct: 7, dur: 7.2, desc: '鋼の障壁がダメージを吸収' });
+M({ id: 'ste_44', name: 'オーバーギア', type: 'steel', cat: 'support', rank: 'B', kind: 'buff', power: 60, range: 0, ct: 9, dur: 10.2, buffs: { atk: 1.3, spd: 1.24 }, desc: '鋼の加護で攻撃・素早さが一時的に上がる' });
+M({ id: 'ste_45', name: 'マグネットプル', type: 'steel', cat: 'support', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 12, radius: 4.3, dur: 6.4, tick: 0.5, pull: 3.6, desc: '鋼の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'ste_46', name: 'リペアマジック', type: 'steel', cat: 'support', rank: 'A', kind: 'healZone', power: 145, range: 4.1, ct: 14, radius: 4.3, dur: 6.6, tick: 0.6, desc: '鋼の癒やしのエリアを作り、中に居る間HP回復' });
+M({ id: 'ste_47', name: 'ギアカッター', type: 'steel', cat: 'atkMagic', rank: 'A', kind: 'homing', power: 99, range: 25, ct: 17, n: 4, speed: 15, turn: 3.5, desc: '敵を追う鋼の魔力球を4発' });
+M({ id: 'ste_48', name: 'ブレードフィールド', type: 'steel', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, desc: '鋼の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'ste_49', name: 'アイアンフォートレス', type: 'steel', cat: 'support', rank: 'S', kind: 'barrier', power: 261, range: 0, ct: 28, dur: 9.6, desc: '鋼の障壁がダメージを吸収' });
+M({ id: 'ste_50', name: 'ソードダンス', type: 'steel', cat: 'support', rank: 'SS', kind: 'summon', power: 360, range: 20, ct: 42, n: 5, dur: 20, desc: '使い魔を5体召喚して敵を追わせる（浮遊剣）' });
+
+// ======================== moves/09_dark.js ========================
+/* =====================================================================
+ * あく (dark) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'dar_01', name: 'かみつく', type: 'dark', cat: 'phys', rank: 'C', kind: 'combo', power: 38, range: 3.3, ct: 3, hits: 3, gap: 0.19, kb: 6, desc: '闇をまとって3連撃' });
+M({ id: 'dar_02', name: 'どろぼう', type: 'dark', cat: 'phys', rank: 'C', kind: 'combo', power: 40, range: 3.4, ct: 4, hits: 4, gap: 0.18, kb: 6, desc: '闇をまとって4連撃' });
+M({ id: 'dar_03', name: 'むれでおそう', type: 'dark', cat: 'phys', rank: 'C', kind: 'combo', power: 49, range: 3.2, ct: 4, hits: 2, gap: 0.2, kb: 6, desc: '闇をまとって2連撃' });
+M({ id: 'dar_04', name: 'はたきおとす', type: 'dark', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 54, range: 6.1, ct: 5, dash: 14.6, kb: 6, desc: '闇をまとって一気に踏み込み斬りつける' });
+M({ id: 'dar_05', name: 'しっぺがえし', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 63, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '闇をまとって3連撃' });
+M({ id: 'dar_06', name: 'つじぎり', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '闇をまとって3連撃' });
+M({ id: 'dar_07', name: 'ふいうち', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 65, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '闇をまとって4連撃' });
+M({ id: 'dar_08', name: 'くさったツメ', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 69, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '闇をまとって4連撃' });
+M({ id: 'dar_09', name: 'かじりつく', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.6, ct: 8, hits: 5, gap: 0.17, kb: 7, desc: '闇をまとって5連撃' });
+M({ id: 'dar_10', name: 'むれがり', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 83, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '闇をまとって3連撃' });
+M({ id: 'dar_11', name: 'ダブルクロー', type: 'dark', cat: 'phys', rank: 'B', kind: 'combo', power: 87, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '闇をまとって3連撃' });
+M({ id: 'dar_12', name: 'かみくだく', type: 'dark', cat: 'phys', rank: 'A', kind: 'combo', power: 93, range: 3.6, ct: 12, hits: 4, gap: 0.18, kb: 8, desc: '闇をまとって4連撃' });
+M({ id: 'dar_13', name: 'ドゲザン', type: 'dark', cat: 'phys', rank: 'A', kind: 'combo', power: 100, range: 3.6, ct: 13, hits: 4, gap: 0.18, kb: 8, desc: '闇をまとって4連撃' });
+M({ id: 'dar_14', name: 'DDラリアット', type: 'dark', cat: 'phys', rank: 'A', kind: 'combo', power: 99, range: 3.7, ct: 14, hits: 5, gap: 0.17, kb: 8, desc: '闇をまとって5連撃' });
+M({ id: 'dar_15', name: 'くらやみのキバ', type: 'dark', cat: 'phys', rank: 'A', kind: 'combo', power: 105, range: 3.7, ct: 16, hits: 5, gap: 0.17, kb: 8, desc: '闇をまとって5連撃' });
+M({ id: 'dar_16', name: 'たましいがり', type: 'dark', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 131, range: 7, ct: 17, dash: 16.6, kb: 8, desc: '闇をまとって一気に踏み込み斬りつける' });
+M({ id: 'dar_17', name: 'イカサマ', type: 'dark', cat: 'phys', rank: 'S', kind: 'combo', power: 148, range: 3.6, ct: 22, hits: 3, gap: 0.19, kb: 9, desc: '闇をまとって3連撃' });
+M({ id: 'dar_18', name: 'つけあがる', type: 'dark', cat: 'phys', rank: 'S', kind: 'combo', power: 166, range: 3.7, ct: 25, hits: 4, gap: 0.18, kb: 9, desc: '闇をまとって4連撃' });
+M({ id: 'dar_19', name: 'ダークアサルト', type: 'dark', cat: 'phys', rank: 'S', kind: 'dashSlash', power: 212, range: 9, ct: 28, dash: 20.1, windup: 0.18, kb: 9, desc: '闇の速さで長距離を突き抜ける' });
+M({ id: 'dar_20', name: 'ナイトメアスラッシュ', type: 'dark', cat: 'phys', rank: 'SS', kind: 'combo', power: 304, range: 4, ct: 42, hits: 6, gap: 0.16, kb: 10, desc: '闇をまとって6連撃' });
+M({ id: 'dar_21', name: 'バークアウト', type: 'dark', cat: 'spec', rank: 'C', kind: 'homing', power: 34, range: 22, ct: 3, n: 2, speed: 13, turn: 3.5, desc: '敵を追う闇の魔力球を2発' });
+M({ id: 'dar_22', name: 'ダーティブラスト', type: 'dark', cat: 'spec', rank: 'C', kind: 'bolt', power: 43, range: 20, ct: 4, speed: 15, radius: 1.2, aoe: 2.2, size: 0.9, kb: 8, desc: '闇の弾を飛ばし、着弾点で爆発' });
+M({ id: 'dar_23', name: 'デビルショット', type: 'dark', cat: 'spec', rank: 'C', kind: 'barrage', power: 39, range: 18, ct: 4, shots: 6, gap: 0.12, speed: 22, spread: 0.06, desc: '闇の弾を6連射' });
+M({ id: 'dar_24', name: 'ねらいうち', type: 'dark', cat: 'spec', rank: 'C', kind: 'bolt', power: 54, range: 20, ct: 5, speed: 20, kb: 5, desc: '闇の弾を高速で飛ばす' });
+M({ id: 'dar_25', name: 'あくのはどう', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 57, range: 26, ct: 7, width: 2.2, windup: 0.4, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_26', name: 'ナイトバースト', type: 'dark', cat: 'spec', rank: 'B', kind: 'bolt', power: 67, range: 22, ct: 7, speed: 16, radius: 1.2, aoe: 2.5, size: 0.9, kb: 8, desc: '闇の弾を飛ばし、着弾点で爆発' });
+M({ id: 'dar_27', name: 'シャドウレイ', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 24, ct: 8, width: 1.4, windup: 0.3, kb: 5, desc: '闇の光線を一直線に発射' });
+M({ id: 'dar_28', name: 'よるのさけび', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 68, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_29', name: 'アビスパルス', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 71, range: 26, ct: 8, width: 2.3, windup: 0.4, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_30', name: 'マリスレーザー', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 83, range: 24, ct: 9, width: 1.5, windup: 0.3, kb: 5, desc: '闇の光線を一直線に発射' });
+M({ id: 'dar_31', name: 'グラビティパルス', type: 'dark', cat: 'spec', rank: 'B', kind: 'beam', power: 78, range: 26, ct: 9, width: 2.4, windup: 0.4, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_32', name: 'ナイトメアレイ', type: 'dark', cat: 'spec', rank: 'A', kind: 'beam', power: 101, range: 26, ct: 12, width: 1.5, windup: 0.3, kb: 5, desc: '闇の光線を一直線に発射' });
+M({ id: 'dar_33', name: 'ダークホール弾', type: 'dark', cat: 'spec', rank: 'A', kind: 'beam', power: 108, range: 26, ct: 13, width: 1.5, windup: 0.3, kb: 5, desc: '闇の光線を一直線に発射' });
+M({ id: 'dar_34', name: 'ブラッドムーン波', type: 'dark', cat: 'spec', rank: 'A', kind: 'beam', power: 104, range: 28, ct: 14, width: 2.4, windup: 0.5, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_35', name: 'ブラックノヴァ', type: 'dark', cat: 'spec', rank: 'A', kind: 'bolt', power: 124, range: 24, ct: 16, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '闇の弾を飛ばし、着弾点で爆発' });
+M({ id: 'dar_36', name: 'ヴォイドキャノン', type: 'dark', cat: 'spec', rank: 'A', kind: 'bolt', power: 131, range: 24, ct: 17, speed: 17, radius: 1.2, aoe: 3, size: 0.9, kb: 8, desc: '闇の弾を飛ばし、着弾点で爆発' });
+M({ id: 'dar_37', name: 'カオスウェーブ', type: 'dark', cat: 'spec', rank: 'S', kind: 'beam', power: 134, range: 30, ct: 22, width: 2.5, windup: 0.5, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_38', name: 'エクリプスビーム', type: 'dark', cat: 'spec', rank: 'S', kind: 'beam', power: 180, range: 28, ct: 25, width: 1.7, windup: 0.4, kb: 5, desc: '闇の光線を一直線に発射' });
+M({ id: 'dar_39', name: 'ドレッドストーム', type: 'dark', cat: 'spec', rank: 'S', kind: 'barrage', power: 144, range: 22, ct: 28, shots: 7, gap: 0.12, speed: 22, spread: 0.06, desc: '闇の弾を7連射' });
+M({ id: 'dar_40', name: 'エンドオブナイト', type: 'dark', cat: 'spec', rank: 'SS', kind: 'beam', power: 351, range: 32, ct: 42, width: 2.8, windup: 0.5, pierce: true, kb: 7, desc: '闇の波動で一直線の敵をまとめて貫く' });
+M({ id: 'dar_41', name: 'ダークミスト', type: 'dark', cat: 'atkMagic', rank: 'C', kind: 'zone', power: 30, range: 18, ct: 3, radius: 3.3, dur: 5, tick: 0.5, desc: '闇の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'dar_42', name: 'スティールバフ', type: 'dark', cat: 'support', rank: 'C', kind: 'buff', power: 37, range: 0, ct: 5, dur: 8.7, buffs: { atk: 1.2 }, desc: '闇の加護で攻撃が一時的に上がる' });
+M({ id: 'dar_43', name: 'シャドウステップ', type: 'dark', cat: 'support', rank: 'B', kind: 'warp', power: 50, range: 16, ct: 7, strike: 38, strikeRange: 3.5, desc: '長距離ワープし、到着と同時に斬撃' });
+M({ id: 'dar_44', name: 'シャドウクローン', type: 'dark', cat: 'support', rank: 'B', kind: 'summon', power: 100, range: 20, ct: 9, n: 2, dur: 14, desc: '使い魔を2体召喚して敵を追わせる' });
+M({ id: 'dar_45', name: 'カースボム', type: 'dark', cat: 'atkMagic', rank: 'A', kind: 'skyfall', power: 101, range: 27, ct: 12, radius: 4.5, delay: 0.9, kb: 8, desc: '狙った地点に闇を降らせる' });
+M({ id: 'dar_46', name: 'サイレンス', type: 'dark', cat: 'support', rank: 'A', kind: 'freeze', power: 50, range: 14, ct: 14, dur: 4.5, maxTargets: 3, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'dar_47', name: 'ウィークネスフレア', type: 'dark', cat: 'atkMagic', rank: 'A', kind: 'zone', power: 92, range: 18, ct: 17, radius: 4.6, dur: 6.4, tick: 0.5, desc: '闇の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'dar_48', name: 'ライフドレイン', type: 'dark', cat: 'support', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, pull: 3.9, desc: '闇の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'dar_49', name: 'ナイトメアバインド', type: 'dark', cat: 'support', rank: 'S', kind: 'freeze', power: 60, range: 14, ct: 28, dur: 5.2, maxTargets: 3, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'dar_50', name: 'ナイトサモン', type: 'dark', cat: 'support', rank: 'SS', kind: 'summon', power: 360, range: 20, ct: 42, n: 5, dur: 20, desc: '使い魔を5体召喚して敵を追わせる（闇騎士召喚）' });
+
+// ======================== moves/10_ghost.js ========================
+/* =====================================================================
+ * ゴースト (ghost) 50技: 物理20 / 特殊20 / 魔法10
+ * 形式は 05_moves_init.js の説明を参照。id は タイプ略称_通し番号(1〜50)。
+ * ※保存データは Moves.list の並びで技を識別するため、既存の技の順番は変えず、追加は末尾に。
+ * ===================================================================== */
+
+M({ id: 'gho_01', name: 'したでなめる', type: 'ghost', cat: 'phys', rank: 'C', kind: 'combo', power: 38, range: 3.3, ct: 3, hits: 3, gap: 0.19, kb: 6, desc: '霊をまとって3連撃' });
+M({ id: 'gho_02', name: 'おどろかす', type: 'ghost', cat: 'phys', rank: 'C', kind: 'dashSlash', power: 43, range: 5.5, ct: 4, dash: 13.2, kb: 6, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_03', name: 'かげうち', type: 'ghost', cat: 'phys', rank: 'C', kind: 'combo', power: 49, range: 3.3, ct: 4, hits: 3, gap: 0.19, kb: 6, desc: '霊をまとって3連撃' });
+M({ id: 'gho_04', name: 'シャドーパンチ', type: 'ghost', cat: 'phys', rank: 'C', kind: 'combo', power: 54, range: 3.2, ct: 5, hits: 2, gap: 0.2, kb: 6, desc: '霊をまとって2連撃' });
+M({ id: 'gho_05', name: 'ホネブーメラン', type: 'ghost', cat: 'phys', rank: 'B', kind: 'combo', power: 58, range: 3.5, ct: 7, hits: 4, gap: 0.18, kb: 7, desc: '霊をまとって4連撃' });
+M({ id: 'gho_06', name: 'シャドークロー', type: 'ghost', cat: 'phys', rank: 'B', kind: 'combo', power: 67, range: 3.4, ct: 7, hits: 3, gap: 0.19, kb: 7, desc: '霊をまとって3連撃' });
+M({ id: 'gho_07', name: 'ゆうれいのて', type: 'ghost', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 71, range: 5.9, ct: 8, dash: 14.2, kb: 7, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_08', name: 'かげぬい', type: 'ghost', cat: 'phys', rank: 'B', kind: 'combo', power: 69, range: 3.5, ct: 8, hits: 4, gap: 0.18, kb: 7, desc: '霊をまとって4連撃' });
+M({ id: 'gho_09', name: 'ゆうれいぎり', type: 'ghost', cat: 'phys', rank: 'B', kind: 'combo', power: 79, range: 3.4, ct: 8, hits: 3, gap: 0.19, kb: 7, desc: '霊をまとって3連撃' });
+M({ id: 'gho_10', name: 'シャドーボーン', type: 'ghost', cat: 'phys', rank: 'B', kind: 'combo', power: 83, range: 3.4, ct: 9, hits: 3, gap: 0.19, kb: 7, desc: '霊をまとって3連撃' });
+M({ id: 'gho_11', name: 'ソウルリープ', type: 'ghost', cat: 'phys', rank: 'B', kind: 'dashSlash', power: 87, range: 6.5, ct: 9, dash: 15.6, kb: 7, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_12', name: 'ゴーストダイブ', type: 'ghost', cat: 'phys', rank: 'A', kind: 'slam', power: 101, range: 5.6, ct: 12, jump: 13.4, kb: 10, desc: '跳び上がって霊の衝撃波を叩きつける' });
+M({ id: 'gho_13', name: 'ファントムスラッシュ', type: 'ghost', cat: 'phys', rank: 'A', kind: 'combo', power: 100, range: 3.6, ct: 13, hits: 4, gap: 0.18, kb: 8, desc: '霊をまとって4連撃' });
+M({ id: 'gho_14', name: 'スピリットファング', type: 'ghost', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 116, range: 6.5, ct: 14, dash: 15.5, kb: 8, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_15', name: 'れいじゅうのいちげき', type: 'ghost', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 124, range: 6.7, ct: 16, dash: 16, kb: 8, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_16', name: 'ゴーストブースト', type: 'ghost', cat: 'phys', rank: 'A', kind: 'dashSlash', power: 131, range: 7, ct: 17, dash: 16.6, kb: 8, desc: '霊をまとって一気に踏み込み斬りつける' });
+M({ id: 'gho_17', name: 'ポルターガイスト', type: 'ghost', cat: 'phys', rank: 'S', kind: 'combo', power: 137, range: 3.7, ct: 22, hits: 4, gap: 0.18, kb: 9, desc: '霊をまとって4連撃' });
+M({ id: 'gho_18', name: '呪いのツメ', type: 'ghost', cat: 'phys', rank: 'S', kind: 'combo', power: 140, range: 3.9, ct: 25, hits: 6, gap: 0.16, kb: 9, desc: '霊をまとって6連撃' });
+M({ id: 'gho_19', name: 'リーパーサイズ', type: 'ghost', cat: 'phys', rank: 'S', kind: 'combo', power: 180, range: 3.8, ct: 28, hits: 5, gap: 0.17, kb: 9, desc: '霊をまとって5連撃' });
+M({ id: 'gho_20', name: 'デスストライク', type: 'ghost', cat: 'phys', rank: 'SS', kind: 'ohko', power: 9999, range: 18, ct: 42, windup: 0.9, cone: 0.93, desc: '【一撃必殺】詠唱後、正面の敵を一撃で倒す。バリアで防げる（一撃必殺）' });
+M({ id: 'gho_21', name: 'あやしいかぜ', type: 'ghost', cat: 'spec', rank: 'C', kind: 'beam', power: 34, range: 24, ct: 3, width: 2, windup: 0.4, pierce: true, kb: 7, desc: '霊の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gho_22', name: 'ぶきみなうめき', type: 'ghost', cat: 'spec', rank: 'C', kind: 'bolt', power: 43, range: 20, ct: 4, speed: 20, kb: 5, desc: '霊の弾を高速で飛ばす' });
+M({ id: 'gho_23', name: 'エクトプラズム弾', type: 'ghost', cat: 'spec', rank: 'C', kind: 'homing', power: 44, range: 22, ct: 4, n: 2, speed: 13, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_24', name: 'ナイトヘッド', type: 'ghost', cat: 'spec', rank: 'C', kind: 'homing', power: 49, range: 22, ct: 5, n: 2, speed: 13, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_25', name: 'ひとだま', type: 'ghost', cat: 'spec', rank: 'B', kind: 'homing', power: 57, range: 23, ct: 7, n: 2, speed: 14, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_26', name: 'たたりめ', type: 'ghost', cat: 'spec', rank: 'B', kind: 'homing', power: 67, range: 23, ct: 7, n: 1, speed: 14, turn: 3.5, desc: '敵を追う霊の魔力球を1発' });
+M({ id: 'gho_27', name: 'ひゃっきやこう', type: 'ghost', cat: 'spec', rank: 'B', kind: 'homing', power: 64, range: 23, ct: 8, n: 2, speed: 14, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_28', name: 'ボーンアロー', type: 'ghost', cat: 'spec', rank: 'B', kind: 'bolt', power: 75, range: 22, ct: 8, speed: 16, radius: 1.2, aoe: 2.6, size: 0.9, kb: 8, desc: '霊の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gho_29', name: 'シャドーボール', type: 'ghost', cat: 'spec', rank: 'B', kind: 'homing', power: 71, range: 23, ct: 8, n: 2, speed: 14, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_30', name: 'たましいすい', type: 'ghost', cat: 'spec', rank: 'B', kind: 'homing', power: 68, range: 23, ct: 9, n: 3, speed: 14, turn: 3.5, desc: '敵を追う霊の魔力球を3発' });
+M({ id: 'gho_31', name: 'スピリットレイ', type: 'ghost', cat: 'spec', rank: 'B', kind: 'beam', power: 87, range: 24, ct: 9, width: 1.6, windup: 0.3, kb: 5, desc: '霊の光線を一直線に発射' });
+M({ id: 'gho_32', name: 'れいこんのうた', type: 'ghost', cat: 'spec', rank: 'A', kind: 'beam', power: 91, range: 28, ct: 12, width: 2.3, windup: 0.5, pierce: true, kb: 7, desc: '霊の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gho_33', name: 'ゴーストレーザー', type: 'ghost', cat: 'spec', rank: 'A', kind: 'beam', power: 108, range: 26, ct: 13, width: 1.5, windup: 0.3, kb: 5, desc: '霊の光線を一直線に発射' });
+M({ id: 'gho_34', name: 'れいきのうず', type: 'ghost', cat: 'spec', rank: 'A', kind: 'beam', power: 116, range: 26, ct: 14, width: 1.6, windup: 0.3, kb: 5, desc: '霊の光線を一直線に発射' });
+M({ id: 'gho_35', name: 'バンシーシャウト', type: 'ghost', cat: 'spec', rank: 'A', kind: 'beam', power: 111, range: 28, ct: 16, width: 2.5, windup: 0.5, pierce: true, kb: 7, desc: '霊の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gho_36', name: 'ネクロパルス', type: 'ghost', cat: 'spec', rank: 'A', kind: 'beam', power: 118, range: 28, ct: 17, width: 2.6, windup: 0.5, pierce: true, kb: 7, desc: '霊の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gho_37', name: 'ファントムノヴァ', type: 'ghost', cat: 'spec', rank: 'S', kind: 'bolt', power: 148, range: 26, ct: 22, speed: 18, radius: 1.2, aoe: 3.1, size: 0.9, kb: 8, desc: '霊の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gho_38', name: 'アンダーワールド波', type: 'ghost', cat: 'spec', rank: 'S', kind: 'beam', power: 162, range: 30, ct: 25, width: 2.6, windup: 0.5, pierce: true, kb: 7, desc: '霊の波動で一直線の敵をまとめて貫く' });
+M({ id: 'gho_39', name: 'ソウルバースト', type: 'ghost', cat: 'spec', rank: 'S', kind: 'bolt', power: 212, range: 26, ct: 28, speed: 18, radius: 1.2, aoe: 3.4, size: 0.9, kb: 8, desc: '霊の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gho_40', name: 'レクイエムキャノン', type: 'ghost', cat: 'spec', rank: 'SS', kind: 'bolt', power: 390, range: 28, ct: 42, speed: 19, radius: 1.2, aoe: 6.5, size: 1.4, kb: 8, desc: '霊の弾を飛ばし、着弾点で爆発' });
+M({ id: 'gho_41', name: 'コンフューズライト', type: 'ghost', cat: 'atkMagic', rank: 'C', kind: 'homing', power: 34, range: 22, ct: 3, n: 2, speed: 13, turn: 3.5, desc: '敵を追う霊の魔力球を2発' });
+M({ id: 'gho_42', name: 'ファントムハンド', type: 'ghost', cat: 'support', rank: 'C', kind: 'zone', power: 38, range: 18, ct: 5, radius: 3.6, dur: 5, tick: 0.5, pull: 3, desc: '霊の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'gho_43', name: 'ファントムベール', type: 'ghost', cat: 'support', rank: 'B', kind: 'barrier', power: 80, range: 0, ct: 7, dur: 7.2, desc: '霊の障壁がダメージを吸収' });
+M({ id: 'gho_44', name: 'ディメンションワープ', type: 'ghost', cat: 'support', rank: 'B', kind: 'warp', power: 0, range: 14, ct: 9, desc: '視線方向へ瞬間移動(一瞬無敵)' });
+M({ id: 'gho_45', name: 'グラッジチェーン', type: 'ghost', cat: 'support', rank: 'A', kind: 'freeze', power: 50, range: 14, ct: 12, dur: 4.5, maxTargets: 3, cone: 0.6, desc: '前方の敵を拘束して動きを封じる' });
+M({ id: 'gho_46', name: 'ポルターガイスト陣', type: 'ghost', cat: 'atkMagic', rank: 'A', kind: 'zone', power: 90, range: 18, ct: 14, radius: 4.4, dur: 6.4, tick: 0.5, desc: '霊の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'gho_47', name: 'ソウルイーター', type: 'ghost', cat: 'support', rank: 'A', kind: 'zone', power: 92, range: 18, ct: 17, radius: 4.6, dur: 6.4, tick: 0.5, pull: 3.6, desc: '霊の領域を展開し、中の敵を継続ダメージ(引き寄せ)' });
+M({ id: 'gho_48', name: 'デスリンク', type: 'ghost', cat: 'atkMagic', rank: 'S', kind: 'zone', power: 130, range: 18, ct: 22, radius: 4.8, dur: 7.1, tick: 0.5, desc: '霊の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'gho_49', name: 'スピリットサモン', type: 'ghost', cat: 'support', rank: 'S', kind: 'summon', power: 261, range: 20, ct: 28, n: 4, dur: 18, desc: '使い魔を4体召喚して敵を追わせる' });
+M({ id: 'gho_50', name: 'レクイエムカウント', type: 'ghost', cat: 'support', rank: 'SS', kind: 'skyfall', power: 390, range: 34, ct: 42, radius: 6, rain: 9, delay: 1.4, height: 22, stagger: 0.18, kb: 8, desc: '霊の雨を降り注がせる' });
 
 // ======================== 06_progress.js ========================
 /* =====================================================================
@@ -2615,15 +3081,22 @@ Store.key = function (id) { return A.dbId(id) || ('n:' + A.name(id)); };
 Store.encode = function (P) {
   var idx = {}, i;
   Moves.list.forEach(function (m, k) { idx[m.id] = k; });
-  var owned = P.moves.filter(function (m) { return idx[m] !== undefined; }).map(function (m) {
+  /* 所持技は500技でも短く済むようビット列(16進)で保存。Lv2以上だけ「番号.Lv」を別に並べる */
+  var bits = [], lvs = [];
+  for (i = 0; i < Moves.list.length; i += 4) bits.push(0);
+  P.moves.forEach(function (m) {
+    var k = idx[m];
+    if (k === undefined) return;
+    bits[k >> 2] |= (1 << (k & 3));
     var lv = Moves.lvOf(P, m);
-    return idx[m].toString(36) + (lv > 1 ? '.' + lv : '');
-  }).join(',');
+    if (lv > 1) lvs.push(k.toString(36) + '.' + lv);
+  });
+  var owned = bits.map(function (b) { return b.toString(16); }).join('');
   var slots = P.slots.map(function (m) { return m && idx[m] !== undefined ? idx[m].toString(36) : ''; }).join(',');
   var o = {
-    v: 1, c: Math.round(P.coins), t: TYPE_IDS.indexOf(P.type),
+    v: 2, c: Math.round(P.coins), t: TYPE_IDS.indexOf(P.type),
     s: STAT_KEYS.map(function (k) { return P.stats[k]; }),
-    m: owned, q: slots, r: Math.round(P.pts), w: [P.wins, P.losses, P.kills, P.cpuWins, P.pulls]
+    m: owned, l: lvs.join(','), q: slots, r: Math.round(P.pts), w: [P.wins, P.losses, P.kills, P.cpuWins, P.pulls, P.bestWave]
   };
   return JSON.stringify(o);
 };
@@ -2632,7 +3105,7 @@ Store.encode = function (P) {
 Store.decode = function (P, str) {
   var o;
   try { o = JSON.parse(str); } catch (e) { return false; }
-  if (!o || o.v !== 1) return false;
+  if (!o || o.v !== 2) return false;
   var i;
   if (typeof o.c === 'number' && o.c >= 0 && o.c < 1e9) P.coins = Math.floor(o.c);
   if (typeof o.t === 'number' && TYPE_IDS[o.t]) P.type = TYPE_IDS[o.t];
@@ -2646,14 +3119,16 @@ Store.decode = function (P, str) {
     if (okS && sum <= CFG.STAT_TOTAL) P.stats = st;
   }
   if (typeof o.m === 'string') {
-    var owned = [], lv = {}, parts = o.m.split(',');
+    var owned = [], lv = {}, k;
+    for (k = 0; k < o.m.length * 4 && k < Moves.list.length; k++) {
+      var d = parseInt(o.m.charAt(k >> 2), 16);
+      if (!isNaN(d) && (d & (1 << (k & 3)))) owned.push(Moves.list[k].id);
+    }
+    var parts = typeof o.l === 'string' && o.l ? o.l.split(',') : [];
     for (i = 0; i < parts.length; i++) {
       var pp = parts[i].split('.'), mv = Moves.list[parseInt(pp[0], 36)];
-      if (!mv || owned.indexOf(mv.id) >= 0) continue;
-      owned.push(mv.id);
-      var l = pp[1] ? parseInt(pp[1], 10) : 1;
-      l = U.clamp(isNaN(l) ? 1 : l, 1, CFG.ECON.MAX_LV);
-      if (l > 1) lv[mv.id] = l;
+      var l = parseInt(pp[1], 10);
+      if (mv && owned.indexOf(mv.id) >= 0 && l > 1) lv[mv.id] = U.clamp(l, 1, CFG.ECON.MAX_LV);
     }
     if (owned.length) { P.moves = owned; P.lv = lv; }
   }
@@ -2669,7 +3144,7 @@ Store.decode = function (P, str) {
   if (typeof o.r === 'number' && o.r >= 0 && o.r < 1e6) P.pts = Math.floor(o.r);
   if (o.w && o.w.length >= 5) {
     P.wins = Math.max(0, o.w[0] | 0); P.losses = Math.max(0, o.w[1] | 0); P.kills = Math.max(0, o.w[2] | 0);
-    P.cpuWins = Math.max(0, o.w[3] | 0); P.pulls = Math.max(0, o.w[4] | 0);
+    P.cpuWins = Math.max(0, o.w[3] | 0); P.pulls = Math.max(0, o.w[4] | 0); P.bestWave = Math.max(0, o.w[5] | 0);
   }
   return true;
 };
@@ -2752,14 +3227,15 @@ Store.saveAll = function () { for (var id in Players) Store.save(Players[id], tr
  *   3つのバトルモード
  *     ranked : ランクマッチ(1vs1)  参加→マッチング→カウントダウン→勝敗でポイント&コイン
  *     brawl  : 大乱闘(全員参加のフリーアリーナ)  キルでコイン(連続キルボーナス)
- *     cpu    : CPU戦(ソロ可)  タイプ持ちCPU(ザコ/強敵/ボス)を倒してコイン + 試し撃ち用ダミー
- *   P.mode = 'lobby' | 'ranked' | 'brawl' | 'cpu'
+ *     colosseum : コロシアム(ソロ可)  ウェーブ連戦 → 3ウェーブごとにボス。敵は進むほど強く、コインも増える。
+ *                 いつでも退出でき、稼いだコインと最高到達ウェーブはそのまま持ち帰れる。ダミーでの試し撃ちも兼ねる。
+ *   P.mode = 'lobby' | 'ranked' | 'brawl' | 'colosseum'   (colosseum で P.col があれば連戦中、無ければ練習場)
  *   PvPダメージが通るのは「大乱闘の参加者同士」と「ランクマッチの対戦相手同士(開始後)」だけ。
  * ===================================================================== */
 
-var Mode = { queue: [], matches: [], tickN: 0 };
+var Mode = { queue: [], matches: [], tickN: 0, venueAt: 0 };
 
-Mode.NAMES = { lobby: 'ロビー', ranked: 'ランクマッチ', brawl: '大乱闘', cpu: 'CPU戦' };
+Mode.NAMES = { lobby: 'ロビー', ranked: 'ランクマッチ', brawl: '大乱闘', colosseum: 'コロシアム' };
 
 /* ---------------------------------------------------------------------
  * 判定
@@ -2814,7 +3290,7 @@ Mode.leave = function (P) {
   P.queued = false;
   if (P.match && P.match.state !== 'done') Mode.endMatch(P.match, P.match.a === P.id ? P.match.b : P.match.a, false, true);
   P.match = null;
-  Mode.dropCpu(P);
+  Colo.end(P);
   P.streak = 0;
 };
 
@@ -2852,49 +3328,142 @@ Mode.joinBrawl = function (P) {
 };
 
 /* ---------------------------------------------------------------------
- * CPU戦
+ * コロシアム: ウェーブ連戦 → ボス戦
+ *   P.col = { wave, state:'prep'|'fight', nextAt, mobs:[], earned, spawnFail }
  * ------------------------------------------------------------------- */
-Mode.dropCpu = function (P) {
-  if (P.cpuMob) { Mobs.drop(P.cpuMob); P.cpuMob = null; }
+var Colo = {};
+
+Colo.isBoss = function (w) { return w % CFG.COLOSSEUM.BOSS_EVERY === 0; };
+
+/* ウェーブ n の敵が使う技ランクの上限(0=C .. 4=SS)。ボス戦は一段上 */
+Colo.rankMax = function (w, boss) {
+  return U.clamp(Math.floor((w - 1) / 3) + (boss ? 1 : 0), 0, RANK_ORDER.length - 1);
 };
 
-/* tier: easy|mid|boss  typeId: タイプID or 'random' */
-Mode.startCpu = function (P, tierKey, typeId) {
-  var T = CFG.MODE.CPU_TIERS[tierKey];
-  if (!T) return false;
+/* ウェーブ n の編成: [{ role:'grunt'|'elite'|'boss', hpMul, atkMul }]  (種類を変えて飽きさせない) */
+Colo.compose = function (w) {
+  var C = CFG.COLOSSEUM, out = [], i;
+  var base = U.clamp(2 + Math.floor((w - 1) / 2), 2, 5);
+  var add = function (role, n, hpMul, atkMul) { for (var k = 0; k < n; k++) out.push({ role: role, hpMul: hpMul, atkMul: atkMul }); };
+  if (Colo.isBoss(w)) {
+    out.push({ role: 'boss', hpMul: 1, atkMul: 1 });
+    add('grunt', U.clamp(Math.floor(w / C.BOSS_EVERY) - 1, 0, 3), 0.8, 1);          // 取り巻き(ウェーブが進むほど増える)
+    return { pattern: 'boss', list: out.slice(0, C.MAX_MOBS) };
+  }
+  var pats = ['swarm', 'duo', 'mixed', 'elite'];
+  var pat = w === 1 ? 'swarm' : pats[(w + U.irand(0, 3)) % pats.length];
+  if (pat === 'swarm') add('grunt', base + 1, 0.6, 0.9);                                   // 小物の群れ
+  else if (pat === 'duo') add('elite', 2, 1.4, 1.15);                                      // 精鋭2体
+  else if (pat === 'mixed') { add('grunt', base - 1, 0.9, 1); add('elite', 1, 1.5, 1.2); } // 混成
+  else { add('elite', 1, 2.2, 1.3); add('grunt', base - 1, 0.8, 1); }                      // 精鋭1+お供
+  return { pattern: pat, list: out.slice(0, C.MAX_MOBS) };
+};
+
+Colo.PAT_NAME = { swarm: '群れ', duo: '精鋭ペア', mixed: '混成部隊', elite: '精鋭+お供', boss: 'ボス戦' };
+
+Colo.spec = function (w, e) {
+  var C = CFG.COLOSSEUM, boss = e.role === 'boss', n = w - 1;
+  var hp = boss ? C.BOSS_HP * (1 + C.BOSS_HP_PER_WAVE * n) : (e.role === 'elite' ? C.ELITE_HP : C.GRUNT_HP) * (1 + C.HP_PER_WAVE * n) * e.hpMul;
+  var atk = (C.ATK_BASE + C.ATK_PER_WAVE * w) * e.atkMul * (boss ? 1.15 : 1);
+  var def = (C.DEF_BASE + C.DEF_PER_WAVE * w) * (boss ? 1.2 : 1);
+  var reward = boss ? 150 + 50 * w : (e.role === 'elite' ? 35 + 9 * w : 20 + 6 * w);
+  var gap = boss ? Math.max(1100, 2100 - 60 * w) : Math.max(1500, 3500 - 90 * w);
+  return {
+    hp: Math.round(hp), reward: Math.round(reward),
+    stats: { hp: 100, atk: atk, spa: atk, mag: atk, def: def, spd: 100 },
+    ai: { rankMax: Colo.rankMax(w, boss), powMult: Math.min(1.5, 0.6 + 0.03 * w) * (boss ? 1.1 : 1), gapMs: gap, range: C.ATK_RANGE, boss: boss }
+  };
+};
+
+/* 練習場(ダミー)へ。連戦は始めない */
+Mode.toPractice = function (P) {
+  if (P.mode !== 'colosseum') { Mode.leave(P); Game.toArena(P.id); }
+  else Colo.end(P);
+  UI.render(P);
+};
+
+/* コロシアム開始(ウェーブ1から)。すでに連戦中なら false */
+Mode.startColosseum = function (P) {
   if (P.queued || P.mode === 'ranked') { A.fly(P.id, 'ランクマッチ中/待機中は挑戦できません', '#ff9a9a', 1200); return false; }
-  if (!TYPE_BY_ID[typeId]) typeId = U.pick(TYPE_IDS);
-  if (P.mode !== 'cpu') { Mode.leave(P); Game.toArena(P.id); }
-  Mode.dropCpu(P);
-  var Ar = CFG.ARENA, a = U.rand(0, Math.PI * 2);
-  var pos = [Ar.x + 0.5 + Math.cos(a) * 6, Ar.y + 1, Ar.z + 0.5 + Math.sin(a) * 6];
-  var stats = { hp: 100, atk: T.atk, spa: T.atk, mag: T.atk, def: T.def, spd: 100 };
-  var tn = TYPE_BY_ID[typeId];
-  var m = Mobs.spawn({ kind: tierKey === 'boss' ? 'boss' : 'cpu', type: typeId, pos: pos, hp: T.hp, stats: stats, reward: T.reward,
-                       owner: P.id, tier: tierKey, once: true, label: (tierKey === 'boss' ? '【BOSS】' : 'CPU') + tn.name + ' ' + T.name });
-  if (!m.id) { A.fly(P.id, 'CPUを出現できませんでした(もう一度)', '#ff9a9a', 1200); Mobs.drop(m); return false; }
-  P.cpuMob = m;
+  if (P.col) { A.fly(P.id, 'すでにコロシアム挑戦中(退出: ロビーへ戻る)', '#aaaaaa', 900); return false; }
+  if (P.mode !== 'colosseum') { Mode.leave(P); Game.toArena(P.id); }
+  var Ar = CFG.ARENA;
   Mode.fresh(P);
   A.setPos(P.id, [Ar.x - 6 + 0.5, Ar.y + 1, Ar.z + 0.5]);
-  Mode.protect(P.id, 1500);
-  A.fly(P.id, 'CPU戦: ' + m.label + ' (' + tn.name + 'タイプ)', tn.color, 1500);
-  A.msg(P.id, '[CPU戦] ' + m.label + '  HP' + T.hp + ' / 撃破で +' + T.reward + 'コイン。タイプ相性を狙おう（' + tn.name + 'は ' +
-    TYPES.filter(function (x) { return Chart.mult(x.id, typeId) > 1; }).map(function (x) { return x.name; }).join('・') + ' が弱点）', tn.color);
+  A.stop(P.id);
+  Mode.protect(P.id, 2500);
+  P.col = { wave: 1, state: 'prep', nextAt: U.now() + 2500, mobs: [], earned: 0, spawnFail: 0 };
+  A.fly(P.id, 'コロシアム開始！', '#ffcc88', 1400);
+  A.msg(P.id, '[コロシアム] ウェーブ連戦。' + CFG.COLOSSEUM.BOSS_EVERY + 'ウェーブごとにボス。進むほど敵が強くなりコインも増える。' +
+    'いつでも退出OK(稼いだコインと最高W' + P.bestWave + 'はそのまま持ち帰れる): ホットバー7番 / !exit', '#ffcc88');
   return true;
 };
 
+Colo.spawnWave = function (P) {
+  var c = P.col, w = c.wave, comp = Colo.compose(w), Ar = CFG.ARENA, made = [], i;
+  for (i = 0; i < comp.list.length; i++) {
+    var e = comp.list[i], sp = Colo.spec(w, e), ty = TYPE_BY_ID[U.pick(TYPE_IDS)];
+    var ang = U.rand(0, Math.PI * 2), rr = e.role === 'boss' ? 7 : U.rand(6, 10);
+    var role = e.role === 'boss' ? '【BOSS】' : (e.role === 'elite' ? '精鋭' : '');
+    var m = Mobs.spawn({
+      kind: e.role === 'boss' ? 'boss' : 'cpu', type: ty.id, owner: P.id, once: true, run: c, role: e.role,
+      pos: [Ar.x + 0.5 + Math.cos(ang) * rr, Ar.y + 1, Ar.z + 0.5 + Math.sin(ang) * rr],
+      hp: sp.hp, stats: sp.stats, reward: sp.reward, ai: sp.ai, label: 'W' + w + ' ' + role + ty.name
+    });
+    if (m.id) made.push(m); else Mobs.drop(m);
+  }
+  c.mobs = made;
+  if (!made.length) { c.spawnFail++; c.nextAt = U.now() + 3000; return; }
+  c.spawnFail = 0; c.state = 'fight';
+  if (w > P.bestWave) { P.bestWave = w; Store.touch(P); }
+  var boss = Colo.isBoss(w);
+  A.fly(P.id, boss ? 'WAVE ' + w + '  BOSS出現！' : 'WAVE ' + w + '  ' + Colo.PAT_NAME[comp.pattern], boss ? '#ff6060' : '#ffe070', 1600);
+  A.msg(P.id, '[コロシアム] WAVE ' + w + (boss ? ' ★ボス戦' : '') + ' (' + Colo.PAT_NAME[comp.pattern] + ') 敵' + made.length + '体: ' +
+    made.map(function (m) { return TYPE_BY_ID[m.type].name; }).join('・') + ' / 最高到達 W' + P.bestWave, boss ? '#ff9090' : '#ffcc88');
+};
+
+Colo.update = function (P) {
+  var c = P.col, t = U.now();
+  if (!c) return;
+  if (c.state === 'prep') {
+    if (t < c.nextAt) return;
+    if (c.spawnFail >= 3) { A.msg(P.id, '[コロシアム] 敵を出現できません。退出します', '#ff9a9a'); Game.toLobby(P.id); return; }
+    Colo.spawnWave(P);
+    return;
+  }
+  var alive = 0;
+  for (var i = 0; i < c.mobs.length; i++) if (!c.mobs[i].gone && !c.mobs[i].dead) alive++;
+  if (alive > 0) return;
+  /* ウェーブクリア */
+  var w = c.wave, boss = Colo.isBoss(w), bonus = 25 + 8 * w + (boss ? 100 : 0);
+  Eco.add(P, bonus); c.earned += bonus;
+  A.fly(P.id, 'WAVE ' + w + ' クリア！ +' + bonus + 'コイン', '#ffe070', 1500);
+  A.msg(P.id, '[コロシアム] WAVE ' + w + ' クリア！ ボーナス +' + bonus + ' / 今回の獲得 ' + c.earned + 'コイン(所持 ' + Eco.fmt(P.coins) + ')。次は WAVE ' + (w + 1) +
+    (Colo.isBoss(w + 1) ? ' ★ボス戦' : '') + '。退出するなら 7番/!exit', '#ffe070');
+  var mx = A.maxHealth(P.id);
+  A.hpChange(P.id, mx * CFG.COLOSSEUM.HEAL_ON_CLEAR, P.id);
+  c.wave = w + 1; c.state = 'prep'; c.nextAt = t + CFG.COLOSSEUM.PREP_MS; c.mobs = [];
+};
+
+/* 連戦を終える(退出/死亡/モード変更/離脱の全経路で呼ばれる)。獲得コインは既に加算済みなのでそのまま残る */
+Colo.end = function (P) {
+  var c = P.col;
+  if (!c) return;
+  for (var i = 0; i < c.mobs.length; i++) Mobs.drop(c.mobs[i]);
+  P.col = null;
+  Store.touch(P);
+  A.msg(P.id, '[コロシアム] 終了  到達 WAVE ' + c.wave + ' / 最高到達 W' + P.bestWave + ' / 今回の獲得 ' + c.earned + 'コイン → 所持 ' + Eco.fmt(P.coins) + '（すべて持ち帰り）', '#ffcc88');
+};
+
+/* モブ撃破: 報酬は倒した本人へ */
 Mode.onMobDie = function (m, src) {
   var P = src ? Players[src] : null;
-  if (!P) { if (m.owner && Players[m.owner]) Players[m.owner].cpuMob = null; return; }
-  var owner = m.owner ? Players[m.owner] : null;
-  if (owner && owner.cpuMob === m) owner.cpuMob = null;
-  if (m.reward > 0) {
-    Eco.add(P, m.reward);
-    P.cpuWins++;
-    A.msg(P.id, '[CPU戦] ' + m.label + ' を撃破！ +' + m.reward + 'コイン (所持 ' + Eco.fmt(P.coins) + ')', '#ffe070');
-    A.fly(P.id, '+' + m.reward + ' コイン', '#ffe070', 1200);
-    A.msg(P.id, 'もう一度挑戦: Bキー → バトル → CPU戦 / !cpu', '#cfe8ff');
-  }
+  if (!P || m.reward <= 0) return;
+  Eco.add(P, m.reward);
+  P.cpuWins++;
+  if (P.col && m.run === P.col) P.col.earned += m.reward;
+  A.msg(P.id, '[コロシアム] ' + m.label + ' を撃破！ +' + m.reward + 'コイン (所持 ' + Eco.fmt(P.coins) + ')', '#ffe070');
+  A.fly(P.id, '+' + m.reward + ' コイン', '#ffe070', 900);
 };
 
 /* ---------------------------------------------------------------------
@@ -2907,7 +3476,7 @@ Mode.enterQueue = function (P) {
   P.queuedAt = U.now();
   Mode.queue.push(P.id);
   A.fly(P.id, 'ランクマッチ: 対戦相手を探しています…', '#9fd0ff', 1400);
-  A.msg(P.id, '[ランクマッチ] 待機中(' + Rank.label(P.pts) + ')。ロビーで待てます。一人なら CPU戦 で練習/コイン稼ぎ！ 取り消し: !cancel', '#9fd0ff');
+  A.msg(P.id, '[ランクマッチ] 待機中(' + Rank.label(P.pts) + ')。ロビーで待てます。一人ならコロシアムでコイン稼ぎ！ 取り消し: !cancel', '#9fd0ff');
   return true;
 };
 
@@ -2916,6 +3485,7 @@ Mode.cancelQueue = function (P) {
   var qi = Mode.queue.indexOf(P.id);
   if (qi >= 0) Mode.queue.splice(qi, 1);
   P.queued = false;
+  if (!Game.inLobby(P.id)) Game.toLobby(P.id);       // コードブロックで会場に入って待っていた場合はロビーへ戻す
   A.fly(P.id, 'マッチングを取り消した', '#aaaaaa', 800);
   return true;
 };
@@ -2929,7 +3499,7 @@ Mode.makeMatch = function (a, b) {
     P.queued = false;
     var qi = Mode.queue.indexOf(id);
     if (qi >= 0) Mode.queue.splice(qi, 1);
-    Mode.dropCpu(P);
+    Colo.end(P);
     P.mode = 'ranked';
     P.match = m;
     P.lockUntil = m.until;
@@ -3046,7 +3616,42 @@ Mode.update = function () {
   /* 持ち主が居なくなった/モードを抜けたCPUを片付ける */
   for (var i = Mobs.list.length - 1; i >= 0; i--) {
     var m = Mobs.list[i];
-    if (m.once && (!m.owner || !Players[m.owner] || Players[m.owner].mode !== 'cpu' || Players[m.owner].cpuMob !== m)) Mobs.drop(m);
+    if (m.once && (!m.owner || !Players[m.owner] || Players[m.owner].mode !== 'colosseum' || Players[m.owner].col !== m.run)) Mobs.drop(m);
+  }
+  for (var id in Players) if (Players[id].col) safe(function () { Colo.update(Players[id]); }, null, 'colo');
+  if (U.now() - Mode.venueAt >= CFG.VENUE.DETECT_MS) { Mode.venueAt = U.now(); safe(Mode.venueWatch, null, 'venue'); }
+};
+
+/* ---------------------------------------------------------------------
+ * 会場の自動検知(コードブロック連携)
+ *   ロビーのコードブロックで 会場の座標(CFG.VENUE のコメント参照)へテレポートしてきた「ロビー状態」のプレイヤーを
+ *   検知して、その会場のモードを即開始する。
+ * ------------------------------------------------------------------- */
+Mode.venues = function () {
+  var Ar = CFG.ARENA, B = CFG.MODE.BRAWL, R = CFG.MODE.RANKED;
+  return [
+    { id: 'colosseum', c: [Ar.x, Ar.y + 1, Ar.z], start: function (P) { return Mode.startColosseum(P); } },
+    { id: 'brawl',     c: [B.x, B.y + 1, B.z],    start: function (P) { return Mode.joinBrawl(P); } },
+    { id: 'ranked',    c: [R.x, R.y + 1, R.z],    start: function (P) { return Mode.enterQueue(P); } }
+  ];
+};
+
+Mode.venueWatch = function () {
+  var vs = Mode.venues(), t = U.now(), R = CFG.VENUE.R;
+  for (var id in Players) {
+    var P = Players[id];
+    if (P.mode !== 'lobby' || P.queued || P.dead || t < (P.venueCool || 0)) continue;
+    var p = A.pos(id);
+    if (!p) continue;
+    for (var i = 0; i < vs.length; i++) {
+      var v = vs[i];
+      if (V.dist2(p, v.c) <= R && Math.abs(p[1] - v.c[1]) <= 6) {
+        P.venueCool = t + 3000;
+        A.fly(id, Mode.NAMES[v.id] + 'へ入場', '#ffe070', 800);
+        v.start(P);
+        break;
+      }
+    }
   }
 };
 
@@ -3143,11 +3748,13 @@ UI.renderBattle = function (P) {
   UI.put(P, 5, CFG.ITEM.info, 1, T.name + ' | ' + Eco.fmt(P.coins) + 'コイン | ' + Rank.name(P.pts),
     'モード: ' + Mode.NAMES[P.mode] + ' | パッシブ【' + T.passive.name + '】' + T.passive.desc + ' | 右クリックで詳細をチャットに表示');
   if (lobby) {
-    UI.put(P, 6, CFG.ITEM.warp, 1, 'CPU戦(ザコ) すぐ開始', '右クリックで1人でも遊べるCPU戦へ。種類はBキー→バトルで選べる');
+    UI.put(P, 6, CFG.ITEM.warp, 1, 'コロシアムに挑戦 (最高W' + P.bestWave + ')', '右クリックで1人でも遊べるウェーブ連戦へ。3ウェーブごとにボス。いつでも退出OK');
     UI.put(P, 7, CFG.ITEM.warp, 1, '大乱闘に参加', '全員が敵のフリーアリーナ。キルでコイン');
     UI.put(P, 9, CFG.ITEM.warp, 1, P.queued ? 'ランクマッチ待機中…(右クリックで取消)' : 'ランクマッチに参加', '1vs1 / 現在 ' + Rank.label(P.pts));
   } else {
-    UI.put(P, 6, CFG.ITEM.warp, 1, P.mode === 'ranked' ? '降参してロビーへ(2回押す)' : 'ロビーへ戻る', '右クリックでロビーへ');
+    UI.put(P, 6, CFG.ITEM.warp, 1,
+      P.mode === 'ranked' ? '降参してロビーへ(2回押す)' : (P.col ? 'コロシアム退出 (W' + P.col.wave + ' 獲得' + P.col.earned + 'c)' : 'ロビーへ戻る'),
+      P.col ? '右クリックでいつでも退出。稼いだコインと最高ウェーブはそのまま持ち帰れる' : '右クリックでロビーへ');
     if (CFG.TEST_MODE) UI.put(P, 7, CFG.ITEM.ui, 1, '[テスト] CTを全てリセット', '右クリックで全技のクールタイムを0に');
     else A.clearSlot(P.id, 7);
     A.clearSlot(P.id, 9);
@@ -3163,7 +3770,7 @@ UI.renderMain = function (P) {
   UI.put(P, 3, CFG.ITEM.info, 1, '所持技の一覧をチャットに出す', '!moves でも可。ガチャ/強化/バトルは Bキー か !gacha !up !battle');
   UI.put(P, 4, CFG.ITEM.info, 1, 'ヘルプ', '!help でも可');
   UI.put(P, 5, CFG.ITEM.warp, 1, 'ロビーへ移動', '安全地帯');
-  UI.put(P, 6, CFG.ITEM.warp, 1, 'アリーナへ移動', '試し撃ち用ダミー/CPUモブあり');
+  UI.put(P, 6, CFG.ITEM.warp, 1, '練習場へ移動', '試し撃ち用ダミーあり(コロシアム会場)');
   UI.put(P, CFG.MENU_SLOT, CFG.ITEM.ui, 1, '← 戦闘に戻る', '');
 };
 
@@ -3276,7 +3883,7 @@ UI.click = function (id, slot) {
     if (slot === CFG.MENU_SLOT) { UI.openMenu(id); return; }
     if (slot === 5) { UI.printStatus(id); return; }
     if (P.mode === 'lobby') {
-      if (slot === 6) Mode.startCpu(P, 'easy', 'random');
+      if (slot === 6) Mode.startColosseum(P);
       else if (slot === 7) Mode.joinBrawl(P);
       else if (slot === 9) { if (P.queued) { Mode.cancelQueue(P); UI.render(P); } else Mode.enterQueue(P); UI.render(P); }
       return;
@@ -3365,8 +3972,8 @@ UI.printHelp = function (id) {
   var lines = [
     '== 特殊・魔法PvP ヘルプ ==',
     '1〜5番=技(選んで右クリックで発動)。★Bキー(ショップ画面)= バトル / ガチャ / 技強化 / 編成 / ステータス / タイプ。',
-    'バトル: ランクマッチ(1vs1・ランク制) / 大乱闘(キルでコイン) / CPU戦(ソロOK)。コインはバトルで稼いで ガチャ・技強化 に使う。',
-    '!battle !ranked !brawl !cpu [easy|mid|boss] [タイプ] !cancel / !gacha <move|magic|mix> [10] / !up <枠1-5> / !coin / !rank / !save',
+    'バトル: ランクマッチ(1vs1・ランク制) / 大乱闘(キルでコイン) / コロシアム(ソロOK・ウェーブ連戦→ボス・いつでも退出)。コインはバトルで稼いで ガチャ・技強化 に使う。',
+    '!battle !ranked !brawl !col(コロシアム) !exit(退出) !cancel / !gacha <move|magic|mix> [10] / !up <枠1-5> / !coin / !rank / !save',
     '!menu = Bキーと同じ画面 / !hotbar = ホットバー型メニュー(予備)' + (CFG.MENU_LOBBY_ONLY ? ' / 変更はロビーで' : ''),
     '!status 状態  !stat <hp|atk|spa|mag|def|spd> <値>  !preset <balance|phys|spec|magic|tank|speed>',
     '!type <タイプ名>  !moves [タイプ/種別]  !equip <枠1-5> <技ID>  !lobby  !arena',
@@ -3382,7 +3989,7 @@ UI.printStatus = function (id) {
   var T = TYPE_BY_ID[P.type];
   A.msg(id, '== ステータス ==  タイプ: ' + T.name + ' / パッシブ「' + T.passive.name + '」' + T.passive.desc, T.color);
   A.msg(id, STAT_KEYS.map(function (k) { return STAT_LABEL[k] + ' ' + P.stats[k]; }).join(' / ') + '  (プール ' + StatUtil.pool(P.stats) + ')', '#ffffff');
-  A.msg(id, 'コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / ' + P.wins + '勝' + P.losses + '敗 / キル' + P.kills + ' / CPU撃破' + P.cpuWins + ' / 所持技' + P.moves.length + ' / ガチャ' + P.pulls + '回', Rank.color(P.pts));
+  A.msg(id, 'コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / ' + P.wins + '勝' + P.losses + '敗 / キル' + P.kills + ' / コロシアム最高W' + P.bestWave + '・撃破' + P.cpuWins + ' / 所持技' + P.moves.length + ' / ガチャ' + P.pulls + '回', Rank.color(P.pts));
   for (var i = 0; i < CFG.SKILL_SLOTS; i++) {
     var mv = P.slots[i] ? Moves.at(Moves.byId[P.slots[i]], Lv.get(P, P.slots[i])) : null;
     A.msg(id, '枠' + (i + 1) + ': ' + (mv ? 'Lv' + Lv.get(P, mv.id) + ' ' + moveLine(mv) : '(空)'), mv ? TYPE_BY_ID[mv.type].color : '#888888');
@@ -3471,18 +4078,16 @@ UI.chat = function (id, text) {
   }
   else if (cmd === 'arena' || cmd === 'practice') { Mode.leave(P); Game.toArena(id); }
   else if (cmd === 'battle') {
-    A.msg(id, '== バトルモード ==  !ranked ランクマッチ(1vs1)  /  !brawl 大乱闘  /  !cpu [easy|mid|boss] [タイプ] CPU戦(ソロOK)  /  !arena 練習場', '#ffe070');
+    A.msg(id, '== バトルモード ==  !ranked ランクマッチ(1vs1)  /  !brawl 大乱闘  /  !col コロシアム(ソロOK・退出 !exit)  /  !arena 練習場', '#ffe070');
   }
   else if (cmd === 'ranked') { if (!Mode.enterQueue(P)) { /* メッセージ済み */ } UI.render(P); }
   else if (cmd === 'cancel') { if (!Mode.cancelQueue(P)) A.msg(id, '待機していません', '#aaaaaa'); UI.render(P); }
   else if (cmd === 'brawl') Mode.joinBrawl(P);
-  else if (cmd === 'cpu') {
-    var tk = (args[0] || 'easy').toLowerCase(), tt = (args[1] || 'random').toLowerCase(), tyid = 'random';
-    if (!CFG.MODE.CPU_TIERS[tk]) { A.msg(id, '使い方: !cpu [easy|mid|boss] [タイプ名]  例: !cpu boss ほのお', '#ff9a9a'); }
-    else {
-      TYPES.forEach(function (T) { if (T.id === tt || T.name === args[1]) tyid = T.id; });
-      Mode.startCpu(P, tk, tyid);
-    }
+  else if (cmd === 'col' || cmd === 'colosseum' || cmd === 'coliseum') Mode.startColosseum(P);
+  else if (cmd === 'exit' || cmd === 'quit') {
+    if (P.mode === 'lobby' && !P.queued) A.msg(id, 'いまはロビーです', '#aaaaaa');
+    else if (P.mode === 'ranked') A.msg(id, 'ランクマッチ中は !lobby を2回押すと降参', '#ff9a9a');
+    else Game.toLobby(id);
   }
   else if (cmd === 'coin' || cmd === 'coins') A.msg(id, 'コイン ' + Eco.fmt(P.coins) + ' / ガチャ: 技' + CFG.ECON.GACHA.move.cost + ' 魔法' + CFG.ECON.GACHA.magic.cost + ' ミックス' + CFG.ECON.GACHA.mix.cost, '#ffe070');
   else if (cmd === 'rank') A.msg(id, 'ランク ' + Rank.label(P.pts) + ' / ' + P.wins + '勝' + P.losses + '敗', Rank.color(P.pts));
@@ -3549,25 +4154,18 @@ UI.shopPump = function () {
     if (Players[q.id]) A.shopItem(q.id, q.cat, q.key, q.item);
   }
 };
-UI.moveLabel = function (mv) { return '[' + mv.rank + ']' + mv.name; };
+/* ショップのドロップダウン用ラベル。同名の技(例: フロストノヴァ=特殊/魔法)は タイプ+分類 を付けて区別する */
+UI._dup = null;
+UI.moveLabel = function (mv) {
+  if (!UI._dup) {
+    var cnt = {};
+    Moves.list.forEach(function (m) { cnt[m.name] = (cnt[m.name] || 0) + 1; });
+    UI._dup = cnt;
+  }
+  return '[' + mv.rank + ']' + mv.name + (UI._dup[mv.name] > 1 ? '・' + TYPE_BY_ID[mv.type].name + CATS[mv.cat].name : '');
+};
 UI.STEP_OPTS = ['+1', '+5', '+10', '+25', '+50', '-1', '-5', '-10', '-25', '-50'];
 
-/* CPU戦の選択肢: 強さ × 相手タイプ */
-UI.cpuOptions = function () {
-  var out = [];
-  Object.keys(CFG.MODE.CPU_TIERS).forEach(function (k) {
-    var T = CFG.MODE.CPU_TIERS[k];
-    out.push(T.name + '(+' + T.reward + 'c) : ランダム');
-    TYPES.forEach(function (ty) { out.push(T.name + '(+' + T.reward + 'c) : ' + ty.name); });
-  });
-  return out;
-};
-UI.parseCpu = function (text) {
-  var tier = null, type = 'random';
-  Object.keys(CFG.MODE.CPU_TIERS).forEach(function (k) { if (text.indexOf(CFG.MODE.CPU_TIERS[k].name + '(') === 0) tier = k; });
-  TYPES.forEach(function (ty) { if (text.indexOf(': ' + ty.name) > 0) type = ty.id; });
-  return tier ? { tier: tier, type: type } : null;
-};
 UI.lvLabel = function (P, mid) {
   var mv = Moves.byId[mid], lv = Lv.get(P, mid);
   return '[' + mv.rank + ']' + mv.name + ' Lv' + lv + '→' + (lv + 1) + ' (' + Lv.cost(P, mid) + 'c)';
@@ -3577,7 +4175,7 @@ UI.shopInit = function () {
   if (UI.shopReady || !A.has('createShopItemForPlayer')) return;
   UI.shopReady = true;
   var C = CFG.SHOP.CAT;
-  A.shopCategory(C.battle, { customTitle: 'バトル', sortPriority: 70, description: 'ランクマッチ / 大乱闘 / CPU戦(ソロ可)' });
+  A.shopCategory(C.battle, { customTitle: 'バトル', sortPriority: 70, description: 'ランクマッチ / 大乱闘 / コロシアム(ソロ可)' });
   A.shopCategory(C.gacha,  { customTitle: 'ガチャ', sortPriority: 60, description: 'コインで技・魔法を入手' });
   A.shopCategory(C.up,     { customTitle: '技強化', sortPriority: 50, description: 'コインで技Lv1〜5' });
   A.shopCategory(C.moves,  { customTitle: '技の編成', sortPriority: 40, description: '所持技から5枠にセット' });
@@ -3624,17 +4222,18 @@ UI.shopBuild = function (P, only) {
       image: img, customTitle: '大乱闘(全員参加)', sortPriority: 90, canBuy: true, buyButtonText: '参加する',
       description: '全員が敵のフリーアリーナ。キル +' + CFG.MODE.BRAWL_KILL_COIN + 'コイン(連続キルでボーナス)。参加中 ' + nb + '人 / 通算キル ' + P.kills + '\n倒されるとロビーへ戻る'
     });
-    put(C.battle, 'b_cpu', {
-      image: img, customTitle: 'CPU戦(ソロOK) : コイン稼ぎ・試し撃ち', sortPriority: 80, canBuy: true, buyButtonText: '挑戦する',
-      description: 'タイプ持ちのCPUと1人で戦う。ザコ/強敵/ボスで報酬が変わる。撃破数 ' + P.cpuWins + '\n↓ 強さ と 相手タイプ を選んで「挑戦する」',
-      userInput: { type: 'dropdown', dropdownOptions: UI.cpuOptions() }
+    put(C.battle, 'b_col', {
+      image: img, customTitle: 'コロシアム(ソロOK) : 最高 W' + P.bestWave + (P.col ? ' / 挑戦中 W' + P.col.wave : ''), sortPriority: 80, canBuy: !P.col, buyButtonText: '挑戦する',
+      description: 'タイプ持ちCPUとのウェーブ連戦。' + CFG.COLOSSEUM.BOSS_EVERY + 'ウェーブごとにボス戦。進むほど敵のHP・攻撃・技ランクが上がり、獲得コインも増える。\n' +
+        'いつでも退出OK(稼いだコインと最高ウェーブはそのまま持ち帰り)。撃破数 ' + P.cpuWins
     });
     put(C.battle, 'b_dummy', {
       image: img, customTitle: '練習場(ダミーに試し撃ち)', sortPriority: 70, canBuy: true, buyButtonText: '移動する',
-      description: '10タイプのダミーが居る。報酬なし。ビルドの威力確認用' });
+      description: '10タイプのダミーが居るコロシアム会場。報酬なし。ビルドの威力確認用' });
     put(C.battle, 'b_lobby', {
-      image: img, customTitle: 'ロビーへ戻る', sortPriority: 60, canBuy: true, buyButtonText: '戻る',
-      description: '現在: ' + Mode.NAMES[P.mode] + (P.mode === 'ranked' ? '  ※ランクマッチ中は降参(敗北)になります' : '') });
+      image: img, customTitle: P.col ? 'コロシアムを退出してロビーへ' : 'ロビーへ戻る', sortPriority: 60, canBuy: true, buyButtonText: P.col ? '退出する' : '戻る',
+      description: '現在: ' + Mode.NAMES[P.mode] + (P.col ? '  (W' + P.col.wave + ' / 今回の獲得 ' + P.col.earned + 'コイン → そのまま持ち帰れます)' : '') +
+        (P.mode === 'ranked' ? '  ※ランクマッチ中は降参(敗北)になります' : '') });
   }
 
   if (!only || only === C.gacha) {
@@ -3688,14 +4287,23 @@ UI.shopBuild = function (P, only) {
   }
 
   if (!only || only === C.moves) {
-    var opts = P.moves.map(function (mid) { return UI.moveLabel(Moves.byId[mid]); });
+    /* 500技ぶんの選択肢は一度に送れないので、タイプで絞ったリスト(最大50技)から選ぶ */
+    var ft = TYPE_BY_ID[P.ui.mvType] ? P.ui.mvType : P.type;
+    var fl = P.moves.map(function (mid) { return Moves.byId[mid]; }).filter(function (m) { return m && m.type === ft; });
+    fl.sort(function (a, b) { return RANK_ORDER.indexOf(b.rank) - RANK_ORDER.indexOf(a.rank); });
+    var opts = fl.map(UI.moveLabel);
+    put(C.moves, 'slot_filter', {
+      image: img, customTitle: '① 表示するタイプ : ' + TYPE_BY_ID[ft].name + ' (所持' + fl.length + '/' + Moves.ofType(ft).length + '技)', sortPriority: 110, canBuy: true, buyButtonText: '切替',
+      description: '下の各枠の選択肢に出す技のタイプを選ぶ(所持技はランクの高い順)。別タイプの技も装備できる',
+      userInput: { type: 'dropdown', dropdownOptions: TYPES.map(function (t) { return t.name; }) }
+    });
     for (i = 0; i < CFG.SKILL_SLOTS; i++) {
       var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
       put(C.moves, 'slot_' + i, {
-        image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + '] Lv' + Lv.get(P, mv.id) : '(空)'), sortPriority: 100 - i, canBuy: true,
+        image: img, customTitle: '② 枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + '] Lv' + Lv.get(P, mv.id) : '(空)'), sortPriority: 100 - i, canBuy: opts.length > 0,
         buyButtonText: '装備',
-        description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ 下のリストから技を選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
-        userInput: { type: 'dropdown', dropdownOptions: opts }
+        description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ ' + TYPE_BY_ID[ft].name + 'タイプの所持技から選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
+        userInput: { type: 'dropdown', dropdownOptions: opts.length ? opts : ['(このタイプの所持技なし)'] }
       });
     }
     put(C.moves, 'slot_default', {
@@ -3738,15 +4346,11 @@ UI.shopBought = function (id, cat, key, item, input) {
       else res = '参加できません';
     }
     else if (key === 'b_brawl') res = Mode.joinBrawl(P) ? '大乱闘に参加！' : '参加できません';
-    else if (key === 'b_cpu') {
-      var sel = UI.parseCpu(text);
-      if (!sel) res = '強さと相手タイプをリストから選んでください';
-      else res = Mode.startCpu(P, sel.tier, sel.type) ? 'CPU戦を開始！' : '開始できません';
-    }
-    else if (key === 'b_dummy') { Mode.leave(P); Game.toArena(id); res = '練習場へ移動'; }
+    else if (key === 'b_col') res = Mode.startColosseum(P) ? 'コロシアム開始！' : '開始できません';
+    else if (key === 'b_dummy') { Mode.toPractice(P); res = '練習場へ移動'; }
     else if (key === 'b_lobby') {
       if (P.mode === 'ranked' && P.match && P.match.state !== 'done') res = 'ランクマッチ中です。ホットバー7番を2回押すと降参できます';
-      else { Game.toLobby(id); res = 'ロビーへ戻った'; }
+      else { var had = !!P.col; Game.toLobby(id); res = had ? 'コロシアムを退出(コインと記録はそのまま)' : 'ロビーへ戻った'; }
     }
     UI.shopBuild(P, C.battle);
   }
@@ -3788,7 +4392,12 @@ UI.shopBought = function (id, cat, key, item, input) {
     UI.shopBuild(P, C.stats);
   }
   else if (cat === C.moves) {
-    if (!UI.editOk(id, '技の編成')) res = 'ロビーで変更してください';
+    if (key === 'slot_filter') {
+      var ftid = null;
+      TYPES.forEach(function (T) { if (T.name === text) ftid = T.id; });
+      if (ftid) { P.ui.mvType = ftid; res = TYPE_BY_ID[ftid].name + 'タイプの技を表示'; } else res = 'タイプを選んでください';
+    }
+    else if (!UI.editOk(id, '技の編成')) res = 'ロビーで変更してください';
     else if (key === 'slot_default') { Loadout.setDefault(P); res = '標準編成に戻した'; }
     else if (key.indexOf('slot_') === 0) {
       var slot = parseInt(key.slice(5), 10), found = null;
@@ -3823,7 +4432,8 @@ UI.shopBought = function (id, cat, key, item, input) {
  * 特殊・魔法PvP  07_main.js
  *   ゲーム進行 / ロビー・アリーナ自動生成 / ダミー・CPUモブ / Bloxd コールバック
  *
- * ロビー(安全地帯: ダメージ無効) ──橋── アリーナ(10タイプのダミー + CPUモブ)
+ * ロビー(安全地帯: ダメージ無効) ──橋── コロシアム会場(練習ダミー + ウェーブ連戦)  /  大乱闘アリーナ / ランクアリーナ
+ * 各会場へは コードブロックのテレポートでも入れる(Mode.venueWatch。座標は CFG.VENUE のコメント参照)
  * ===================================================================== */
 
 var Game = {
@@ -3851,9 +4461,9 @@ Game.newPlayer = function (id) {
   var P = {
     id: id, type: 'normal', stats: StatUtil.copy(STAT_PRESETS.balance),
     moves: Moves.initialOwned(), lv: {}, slots: [null, null, null, null, null], cd: {}, shown: [],
-    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
-    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0,
-    mode: 'lobby', queued: false, queuedAt: 0, match: null, cpuMob: null, streak: 0, lockUntil: 0, leaveAt: 0,
+    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0, mvType: null },
+    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0, bestWave: 0,
+    mode: 'lobby', queued: false, queuedAt: 0, match: null, col: null, venueCool: 0, streak: 0, lockUntil: 0, leaveAt: 0,
     dirty: false, savedAt: 0, fresh: true,
     dead: false, lastClick: 0
   };
@@ -3879,7 +4489,7 @@ Game.resetStatus = function (id) {
 
 Game.toLobby = function (id) {
   var L = CFG.LOBBY;
-  if (Players[id]) { Players[id].leaveAt = 0; Mode.set(Players[id], 'lobby'); }
+  if (Players[id]) { Players[id].leaveAt = 0; Players[id].venueCool = U.now() + 3000; Mode.set(Players[id], 'lobby'); }
   Game.resetStatus(id);
   A.setPos(id, [L.x + 0.5 + U.rand(-3, 3), L.y + 1, L.z + 0.5 + U.rand(-3, 3)]);
   A.stop(id);
@@ -3888,11 +4498,11 @@ Game.toLobby = function (id) {
 
 Game.toArena = function (id) {
   var Ar = CFG.ARENA;
-  if (Players[id] && Players[id].mode !== 'cpu') Mode.set(Players[id], 'cpu');
+  if (Players[id] && Players[id].mode !== 'colosseum') Mode.set(Players[id], 'colosseum');
   Game.resetStatus(id);
   A.setPos(id, [Ar.x - Ar.r + 4, Ar.y + 1, Ar.z + 0.5 + U.rand(-1.5, 1.5)]);
   A.stop(id);
-  A.fly(id, '練習場 / CPU戦アリーナ  ダミーに技を試そう', '#ffcc88', 900);
+  A.fly(id, 'コロシアム会場(練習場)  ダミーに技を試そう', '#ffcc88', 900);
 };
 
 Game.toggleZone = function (id) {
@@ -4015,7 +4625,7 @@ Game.spawnMobs = function () {
   for (i = 0; i < Game.dummySpots.length; i++) {
     Mobs.spawn({ kind: 'dummy', type: Game.dummySpots[i].type, pos: Game.dummySpots[i].pos });
   }
-  /* CPU(ザコ/強敵/ボス)は CPU戦を始めた時にその人専用で出現する(Mode.startCpu) */
+  /* コロシアムの敵(ザコ/精鋭/ボス)は、挑戦を始めた時にその人専用で出現する(Colo.spawnWave) */
 };
 
 Game.printDummies = function (id) {
@@ -4077,8 +4687,8 @@ onPlayerJoin = function (playerId, fromGameReset) {
     } else {
       A.msg(playerId, '★ おかえり！ セーブデータを読み込んだ  コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / 所持技' + P.moves.length, '#ffe070');
     }
-    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/CPU戦(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=CPU戦 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
+    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/コロシアム(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=コロシアム 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
   }, null, 'onPlayerJoin');
 };
 

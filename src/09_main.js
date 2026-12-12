@@ -2,7 +2,8 @@
  * 特殊・魔法PvP  07_main.js
  *   ゲーム進行 / ロビー・アリーナ自動生成 / ダミー・CPUモブ / Bloxd コールバック
  *
- * ロビー(安全地帯: ダメージ無効) ──橋── アリーナ(10タイプのダミー + CPUモブ)
+ * ロビー(安全地帯: ダメージ無効) ──橋── コロシアム会場(練習ダミー + ウェーブ連戦)  /  大乱闘アリーナ / ランクアリーナ
+ * 各会場へは コードブロックのテレポートでも入れる(Mode.venueWatch。座標は CFG.VENUE のコメント参照)
  * ===================================================================== */
 
 var Game = {
@@ -30,9 +31,9 @@ Game.newPlayer = function (id) {
   var P = {
     id: id, type: 'normal', stats: StatUtil.copy(STAT_PRESETS.balance),
     moves: Moves.initialOwned(), lv: {}, slots: [null, null, null, null, null], cd: {}, shown: [],
-    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
-    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0,
-    mode: 'lobby', queued: false, queuedAt: 0, match: null, cpuMob: null, streak: 0, lockUntil: 0, leaveAt: 0,
+    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0, mvType: null },
+    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0, bestWave: 0,
+    mode: 'lobby', queued: false, queuedAt: 0, match: null, col: null, venueCool: 0, streak: 0, lockUntil: 0, leaveAt: 0,
     dirty: false, savedAt: 0, fresh: true,
     dead: false, lastClick: 0
   };
@@ -58,7 +59,7 @@ Game.resetStatus = function (id) {
 
 Game.toLobby = function (id) {
   var L = CFG.LOBBY;
-  if (Players[id]) { Players[id].leaveAt = 0; Mode.set(Players[id], 'lobby'); }
+  if (Players[id]) { Players[id].leaveAt = 0; Players[id].venueCool = U.now() + 3000; Mode.set(Players[id], 'lobby'); }
   Game.resetStatus(id);
   A.setPos(id, [L.x + 0.5 + U.rand(-3, 3), L.y + 1, L.z + 0.5 + U.rand(-3, 3)]);
   A.stop(id);
@@ -67,11 +68,11 @@ Game.toLobby = function (id) {
 
 Game.toArena = function (id) {
   var Ar = CFG.ARENA;
-  if (Players[id] && Players[id].mode !== 'cpu') Mode.set(Players[id], 'cpu');
+  if (Players[id] && Players[id].mode !== 'colosseum') Mode.set(Players[id], 'colosseum');
   Game.resetStatus(id);
   A.setPos(id, [Ar.x - Ar.r + 4, Ar.y + 1, Ar.z + 0.5 + U.rand(-1.5, 1.5)]);
   A.stop(id);
-  A.fly(id, '練習場 / CPU戦アリーナ  ダミーに技を試そう', '#ffcc88', 900);
+  A.fly(id, 'コロシアム会場(練習場)  ダミーに技を試そう', '#ffcc88', 900);
 };
 
 Game.toggleZone = function (id) {
@@ -194,7 +195,7 @@ Game.spawnMobs = function () {
   for (i = 0; i < Game.dummySpots.length; i++) {
     Mobs.spawn({ kind: 'dummy', type: Game.dummySpots[i].type, pos: Game.dummySpots[i].pos });
   }
-  /* CPU(ザコ/強敵/ボス)は CPU戦を始めた時にその人専用で出現する(Mode.startCpu) */
+  /* コロシアムの敵(ザコ/精鋭/ボス)は、挑戦を始めた時にその人専用で出現する(Colo.spawnWave) */
 };
 
 Game.printDummies = function (id) {
@@ -256,8 +257,8 @@ onPlayerJoin = function (playerId, fromGameReset) {
     } else {
       A.msg(playerId, '★ おかえり！ セーブデータを読み込んだ  コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / 所持技' + P.moves.length, '#ffe070');
     }
-    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/CPU戦(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=CPU戦 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
+    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/コロシアム(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=コロシアム 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
   }, null, 'onPlayerJoin');
 };
 

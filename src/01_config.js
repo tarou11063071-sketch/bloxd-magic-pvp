@@ -59,7 +59,7 @@ var CFG = {
 
   /* ---- バトルモード ---- */
   MODE: {
-    /* 大乱闘アリーナ / ランクマッチアリーナ。CPU戦は ARENA(試し撃ち兼用) を使う */
+    /* 大乱闘アリーナ / ランクマッチアリーナ。コロシアムは ARENA(試し撃ち兼用) を使う */
     BRAWL:  { x: 140, y: 150, z: 0, r: 22 },
     RANKED: { x: 220, y: 150, z: 0, r: 13 },
     BRAWL_KILL_COIN: 60,
@@ -68,14 +68,32 @@ var CFG = {
     RANKED_LOSE: { pts: -18, coin: 40 },
     RANKED_DRAW: { pts: 0, coin: 80 },
     RANKED_COUNTDOWN_MS: 4000,
-    RANKED_MAX_MS: 120000,
-    CPU_TIERS: {
-      easy: { name: 'ザコ',   hp: 260,  atk: 70,  def: 80,  power: 0.6, gapMs: 3200, reward: 40,  label: 'Lv1' },
-      mid:  { name: '強敵',   hp: 520,  atk: 110, def: 110, power: 0.85, gapMs: 2600, reward: 110, label: 'Lv2' },
-      boss: { name: 'ボス',   hp: 1500, atk: 150, def: 160, power: 1.1, gapMs: 1800, reward: 350, label: 'BOSS' }
-    },
-    CPU_RANGE: 15
+    RANKED_MAX_MS: 120000
   },
+
+  /* ---- コロシアム(ウェーブ連戦 → 3ウェーブごとにボス) ----
+   *  ウェーブ n: HP・攻撃力・防御・使用技のランク・獲得コインが上がり続ける。いつでも退出可(稼いだコインと最高ウェーブは保持) */
+  COLOSSEUM: {
+    BOSS_EVERY: 3,             // このウェーブごとにボス戦
+    PREP_MS: 4000,             // ウェーブ間の準備時間
+    MAX_MOBS: 6,               // 1ウェーブ同時出現数の上限(Bloxdのモブ負荷対策)
+    GRUNT_HP: 200, ELITE_HP: 300, BOSS_HP: 1100,
+    HP_PER_WAVE: 0.25,         // ウェーブごとのHP増加率(ボスは BOSS_HP_PER_WAVE)
+    BOSS_HP_PER_WAVE: 0.22,
+    ATK_BASE: 70, ATK_PER_WAVE: 8,
+    DEF_BASE: 70, DEF_PER_WAVE: 6,
+    HEAL_ON_CLEAR: 0.35,       // ウェーブクリア時の回復割合(最大HP比)
+    ATK_RANGE: 15
+  },
+
+  /* ---- 会場座標とコードブロック連携 ----
+   *  ロビーに置いたコードブロックの「テレポート先」を、下の座標にすると、その会場のモードが自動で始まる。
+   *  (プレイヤーがロビー状態のまま この座標の半径 R ブロック内に現れたら自動検知して開始)
+   *    コロシアム  : x=64  y=151 z=0     (練習場ダミー / ウェーブ連戦 の会場。ARENA中心)
+   *    大乱闘      : x=140 y=151 z=0     (BRAWL中心)
+   *    ランクマッチ: x=220 y=151 z=0     (RANKED中心。マッチング待機になり、相手が見つかると会場内の開始位置へ)
+   *  座標を変える時は ARENA / MODE.BRAWL / MODE.RANKED を直せば、ここの値は自動で追従する。 */
+  VENUE: { R: 4, DETECT_MS: 250 },
 
   /* ---- データ保存 ---- */
   SAVE: {

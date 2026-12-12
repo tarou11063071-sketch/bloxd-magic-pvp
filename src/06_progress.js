@@ -218,15 +218,22 @@ Store.key = function (id) { return A.dbId(id) || ('n:' + A.name(id)); };
 Store.encode = function (P) {
   var idx = {}, i;
   Moves.list.forEach(function (m, k) { idx[m.id] = k; });
-  var owned = P.moves.filter(function (m) { return idx[m] !== undefined; }).map(function (m) {
+  /* 所持技は500技でも短く済むようビット列(16進)で保存。Lv2以上だけ「番号.Lv」を別に並べる */
+  var bits = [], lvs = [];
+  for (i = 0; i < Moves.list.length; i += 4) bits.push(0);
+  P.moves.forEach(function (m) {
+    var k = idx[m];
+    if (k === undefined) return;
+    bits[k >> 2] |= (1 << (k & 3));
     var lv = Moves.lvOf(P, m);
-    return idx[m].toString(36) + (lv > 1 ? '.' + lv : '');
-  }).join(',');
+    if (lv > 1) lvs.push(k.toString(36) + '.' + lv);
+  });
+  var owned = bits.map(function (b) { return b.toString(16); }).join('');
   var slots = P.slots.map(function (m) { return m && idx[m] !== undefined ? idx[m].toString(36) : ''; }).join(',');
   var o = {
-    v: 1, c: Math.round(P.coins), t: TYPE_IDS.indexOf(P.type),
+    v: 2, c: Math.round(P.coins), t: TYPE_IDS.indexOf(P.type),
     s: STAT_KEYS.map(function (k) { return P.stats[k]; }),
-    m: owned, q: slots, r: Math.round(P.pts), w: [P.wins, P.losses, P.kills, P.cpuWins, P.pulls]
+    m: owned, l: lvs.join(','), q: slots, r: Math.round(P.pts), w: [P.wins, P.losses, P.kills, P.cpuWins, P.pulls, P.bestWave]
   };
   return JSON.stringify(o);
 };
@@ -235,7 +242,7 @@ Store.encode = function (P) {
 Store.decode = function (P, str) {
   var o;
   try { o = JSON.parse(str); } catch (e) { return false; }
-  if (!o || o.v !== 1) return false;
+  if (!o || o.v !== 2) return false;
   var i;
   if (typeof o.c === 'number' && o.c >= 0 && o.c < 1e9) P.coins = Math.floor(o.c);
   if (typeof o.t === 'number' && TYPE_IDS[o.t]) P.type = TYPE_IDS[o.t];
@@ -249,14 +256,16 @@ Store.decode = function (P, str) {
     if (okS && sum <= CFG.STAT_TOTAL) P.stats = st;
   }
   if (typeof o.m === 'string') {
-    var owned = [], lv = {}, parts = o.m.split(',');
+    var owned = [], lv = {}, k;
+    for (k = 0; k < o.m.length * 4 && k < Moves.list.length; k++) {
+      var d = parseInt(o.m.charAt(k >> 2), 16);
+      if (!isNaN(d) && (d & (1 << (k & 3)))) owned.push(Moves.list[k].id);
+    }
+    var parts = typeof o.l === 'string' && o.l ? o.l.split(',') : [];
     for (i = 0; i < parts.length; i++) {
       var pp = parts[i].split('.'), mv = Moves.list[parseInt(pp[0], 36)];
-      if (!mv || owned.indexOf(mv.id) >= 0) continue;
-      owned.push(mv.id);
-      var l = pp[1] ? parseInt(pp[1], 10) : 1;
-      l = U.clamp(isNaN(l) ? 1 : l, 1, CFG.ECON.MAX_LV);
-      if (l > 1) lv[mv.id] = l;
+      var l = parseInt(pp[1], 10);
+      if (mv && owned.indexOf(mv.id) >= 0 && l > 1) lv[mv.id] = U.clamp(l, 1, CFG.ECON.MAX_LV);
     }
     if (owned.length) { P.moves = owned; P.lv = lv; }
   }
@@ -272,7 +281,7 @@ Store.decode = function (P, str) {
   if (typeof o.r === 'number' && o.r >= 0 && o.r < 1e6) P.pts = Math.floor(o.r);
   if (o.w && o.w.length >= 5) {
     P.wins = Math.max(0, o.w[0] | 0); P.losses = Math.max(0, o.w[1] | 0); P.kills = Math.max(0, o.w[2] | 0);
-    P.cpuWins = Math.max(0, o.w[3] | 0); P.pulls = Math.max(0, o.w[4] | 0);
+    P.cpuWins = Math.max(0, o.w[3] | 0); P.pulls = Math.max(0, o.w[4] | 0); P.bestWave = Math.max(0, o.w[5] | 0);
   }
   return true;
 };

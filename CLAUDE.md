@@ -1,6 +1,6 @@
 # CLAUDE.md — 特殊・魔法PvP (Bloxd.io World Code)
 
-Bloxd.io の **World Code** で動くアクションPvP。10タイプ × 将来50技 = 500技まで拡張できるよう、
+Bloxd.io の **World Code** で動くアクションPvP。10タイプ × 50技 = **全500技**を登録済み。
 データ(技定義)と挙動(Kinds)とメッシュ管理を分離している。
 
 ## コマンド
@@ -21,9 +21,10 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 | `src/02_types.js` | 10タイプ・相性表・固有パッシブ・ランク・ステータス式(`Calc`)・`moveLine()` |
 | `src/03_mesh_mgr.js` | **`Mesh`(メッシュ一元管理)** と `Fx`(演出ヘルパー) |
 | `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/`Sched`/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
-| `src/05_moves_init.js` | 初期50技 + SS2技のデータ(`M({...})`) |
+| `src/05_moves_init.js` | `M`=`defineMove` と `Moves.ids/ofType/initialOwned/defaultLoadout`(技データ本体は下) |
+| `src/moves/01_normal.js … 10_ghost.js` | **全500技**(タイプごと物理20・特殊20・魔法10)。ID は `nor_01…nor_50`(`nor/fir/wat/gra/ele/ice/roc/ste/dar/gho`、1-20物理・21-40特殊・41-50魔法) |
 | `src/06_progress.js` | `Eco`(コイン) / `Gacha`(3種) / `Lv`(技Lv1〜5) / `Rank`(木〜ムーンオーブ) / `Store`(永続保存) |
-| `src/07_modes.js` | `Mode`: ランクマッチ(1vs1) / 大乱闘 / CPU戦。PvP可否 `Mode.pvpOk` もここ |
+| `src/07_modes.js` | `Mode`: ランクマッチ(1vs1) / 大乱闘 / コロシアム(`Colo`: ウェーブ連戦+ボス)・会場自動検知(`Mode.venueWatch`)。PvP可否 `Mode.pvpOk` もここ |
 | `src/08_ui.js` | Bキーのショップ画面(バトル/ガチャ/技強化/編成/ステータス/タイプ/情報) / ホットバー / チャットコマンド |
 | `src/09_main.js` | `Game`(ロビー・3アリーナ生成・ダミー) と Bloxd コールバック(`tick`, `onPlayerJoin`, `doPeriodicSave` …) |
 
@@ -53,9 +54,9 @@ Bloxd のメッシュは **物理なし400個 / 描画100個** が上限。`src/
 - エンティティAPIが使えない/不正な場合は自動で**ブロック代替描画**(演出を一時ブロックで表現し、TTLで Air に戻す)に切り替わる。
 - プレイヤー離脱時は `Eng.purge(id)` が `Mesh.clearOwner` / `Sched.clearOwner` 等を呼ぶ。
 
-## 技を追加する（500技へ）
+## 技を追加する
 
-`src/05_moves_init.js` に1行足すだけ:
+全500技は `src/moves/` にある。追加・修正は該当タイプのファイルに1行足すだけ(**保存形式が `Moves.list` の並びに依存するので、既存の順番は崩さず末尾に足す**):
 
 ```js
 M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B', kind:'combo',
@@ -78,13 +79,13 @@ M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B
 - **入室時**: 保存データを読む → `clearInventory`で全アイテム削除 → サバイバル+アドベンチャー化(`A.survivalAdventure`: `setGameMode`が有れば使い、無ければ `setClientOptions({canChange:false})`) → ロビーへ。
 - **ガチャ**(`CFG.ECON`): 技(物理/特殊)・魔法(攻撃/補助)・ミックス。排出率 C52/B30/A13/S4.5/SS0.5%、10連はB以上1つ保証、重複は技Lv+1(Lv5ならコイン還元)。該当ランクが空なら一段下から出す。
 - **技Lv**: Lv1〜5。威力+8%/CT-5%/魔法の効果時間+10% per Lv。実体は `Moves.at(mv, lv)`(コピー)で、`Eng.cast` が差し替える。技定義の原本は書き換えない。費用=ランク基本額×現在Lv。
-- **モード**(`P.mode` = lobby/ranked/brawl/cpu): PvPが通るのは「大乱闘の参加者同士」と「ランクの対戦相手(カウントダウン後)」だけ。ロビーでは攻撃技不可。CPU戦のCPUは `Mobs.spawn({once:true, owner, tier})` の使い捨て(撃破/離脱/ロビー帰還で `Mobs.drop`)。
+- **モード**(`P.mode` = lobby/ranked/brawl/colosseum): PvPが通るのは「大乱闘の参加者同士」と「ランクの対戦相手(カウントダウン後)」だけ。ロビーでは攻撃技不可。CPU戦のCPUは `Mobs.spawn({once:true, owner, tier})` の使い捨て(撃破/離脱/ロビー帰還で `Mobs.drop`)。
 - **ランク**: 100ptごとに1段階(木Ⅰ=0pt … ムーンオーブⅢ=1700pt〜)。勝 +30(格上ほど多め) / 負 -18 / 引分 0、コインも付与。
 - **保存**(`Store`): コイン/所持技/技Lv/タイプ/配分/編成/ランク/戦績を JSON 化(技はインデックスで保存 → **新しい技は `Moves.list` の末尾側に足し、既存の並びを崩さない**)。書き込み先は ①Bloxdの永続API(候補名 `CFG.SAVE.NATIVE_*`) ②インベントリ30番の非表示セーブアイテム ③サーバーメモリ。`!save`でコード表示。`!load`と`!give`は `TEST_MODE` のみ(公開時はチート防止のため無効)。
 
 - 10タイプ(単タイプ固定・ロビーで変更可)、固有パッシブは `TYPES[].passive`(`02_types.js`)。
 - ステータス6種(HP/攻撃/特攻/魔法/防御/素早さ)を合計500ptで自由配分(`StatUtil`)。いつでもメニューか `!stat`/`!preset` で振り直し。
-- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / ロビーでは 7=CPU戦(ザコ) 8=大乱闘 9=メニュー(Bキー画面) 0=ランクマッチ、バトル中は 7=ロビーへ(ランク中は2回押しで降参) 8=テスト用CTリセット。技アイテムはインベントリ操作で動かせない。
+- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / ロビーでは 7=コロシアム(コロシアム中は同じ7番が退出) 8=大乱闘 9=メニュー(Bキー画面) 0=ランクマッチ、バトル中は 7=ロビーへ(ランク中は2回押しで降参) 8=テスト用CTリセット。技アイテムはインベントリ操作で動かせない。
 - 素手のダメージは `onPlayerDamagingOtherPlayer` で無効化。ダメージは全て技エンジン経由。ロビー(安全地帯)ではPvPダメージ無し。
 - クールタイムは**技IDごと**に保持（枠入れ替えでの回避を防ぐ）。
 - ダミー/CPUモブの HP は仮想HP(`Mobs`)。プレイヤーの HP は Bloxd の実HPを `Calc.effHP` で換算して増減する。
@@ -118,13 +119,34 @@ API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古�
 
 ## 座標とテスト環境
 
-- ロビー `CFG.LOBBY`(0,150,0) / 練習場・CPU戦 `CFG.ARENA`(64,150,0) / 大乱闘 `CFG.MODE.BRAWL`(140,150,0) / ランクマッチ `CFG.MODE.RANKED`(220,150,0) を空中に自動生成（地形と干渉しないよう y=150）。最初の参加者が入ると生成開始。
-- 練習場(ARENA): 10タイプのダミー(報酬なし・倒しても数秒で復活)。CPU戦はここに専用CPUを出す。
+- ロビー `CFG.LOBBY`(0,150,0) / 練習場・コロシアム `CFG.ARENA`(64,150,0) / 大乱闘 `CFG.MODE.BRAWL`(140,150,0) / ランクマッチ `CFG.MODE.RANKED`(220,150,0) を空中に自動生成（地形と干渉しないよう y=150）。最初の参加者が入ると生成開始。
+- 練習場(ARENA): 10タイプのダミー(報酬なし・倒しても数秒で復活)。コロシアムはここに専用CPUを出す。
 - チャット: `!battle !ranked !cancel !brawl !cpu [easy|mid|boss] [タイプ] !gacha <move|magic|mix> [10] !up <枠> !coin !rank !save`
 - テスト用コマンド(`CFG.TEST_MODE`): `!cd` `!dummies` `!mesh` `!debug` `!clear` `!give <コイン>` `!load <コード>`。公開時は `TEST_MODE:false`。
 
 ## スモークテスト(`tools/smoke_test.js`)が見ているもの
 
 相性表100通りを仕様と突き合わせ / 50技の内訳(物理2・特殊1・攻撃魔法1・補助魔法1 ×10タイプ) / ランクCT範囲 /
-全59技の実発動(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
+全500技の実発動(block モードは抜き取り)(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
 ガチャ(3種のカテゴリ/ランク確率/10連保証/重複) / 技Lv(威力・CT・効果時間・費用) / 保存(再入室で復元・改ざんコード耐性・入室時の全アイテム削除) / ランクマッチ(マッチング・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルコイン) / CPU戦(報酬・CPU攻撃・後始末) / API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
+
+## コロシアム(連戦＆ボス戦)
+
+- 開始: ロビーのホットバー7 / ショップ `b_col` / `!col` / **会場の座標へテレポート**。退出: 同7番 / `b_lobby` / `!exit`。いつでも退出可能で、稼いだコインと最高ウェーブ(`P.bestWave`)はそのまま持ち帰る。死亡でも同様(連戦は終了)。
+- `Colo.compose(w)`: 通常ウェーブは2〜6体(swarm/duo/mixed/elite)、`CFG.COLOSSEUM.BOSS_EVERY`(=3)ウェーブごとにボス+取り巻き。敵は各タイプ(技を使う)。
+- `Colo.spec`: ウェーブごとに HP / 攻撃 / 防御 / 報酬コインが増加、敵の技ランク上限 `Colo.rankMax` も段階的に上昇(C→B→A→S→SS)。ウェーブクリアでボーナスと35%回復。
+
+## 会場とコードブロック
+
+ロビーのコードブロックから下記座標へ**テレポートさせるだけ**で、`Mode.venueWatch`(0.25秒ごと、水平半径 `CFG.VENUE.R`=4)が検知して即開始する。座標はコメントとして `src/01_config.js` の `VENUE` にも記載。
+
+| 会場 | 座標 | 動作 |
+|---|---|---|
+| コロシアム | (64, 151, 0) | 連戦を即開始 |
+| 大乱闘 | (140, 151, 0) | 参加 |
+| ランクマッチ | (220, 151, 0) | 対戦待ち行列へ(その場で待機。`!cancel` でロビーへ戻る) |
+
+## 注意(実機未確認)
+
+- 出力は約295KB。貼り付け上限が不明なため、`build.js` はサイズ警告を出す。
+- 永続保存はインベントリ30番のセーブアイテム前提(ワールドがインベントリを保存する設定が必要)。保存形式は `v:2`(所持技ビットマップ+Lv表+最高ウェーブ)。

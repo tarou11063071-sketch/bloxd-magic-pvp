@@ -19,7 +19,10 @@ var OUT = path.join(ROOT, 'dist_world_code.js');
 /* 結合順（依存順）。ここに無い src/*.js があればエラーにする */
 var FILES = [
   '01_config.js', '02_types.js', '03_mesh_mgr.js', '04_move_engine.js',
-  '05_moves_init.js', '06_progress.js', '07_modes.js', '08_ui.js', '09_main.js'
+  '05_moves_init.js',
+  'moves/01_normal.js', 'moves/02_fire.js', 'moves/03_water.js', 'moves/04_grass.js', 'moves/05_electric.js',
+  'moves/06_ice.js', 'moves/07_rock.js', 'moves/08_steel.js', 'moves/09_dark.js', 'moves/10_ghost.js',
+  '06_progress.js', '07_modes.js', '08_ui.js', '09_main.js'
 ];
 
 var WORLD_CODE_SOFT_LIMIT = 200 * 1024; // 目安(バイト)。超えたら警告のみ
@@ -29,7 +32,14 @@ function ok(msg) { console.log('\x1b[32m[build]\x1b[0m ' + msg); }
 function warn(msg) { console.log('\x1b[33m[build] WARN: ' + msg + '\x1b[0m'); }
 
 /* --- 1. ファイル構成チェック --- */
-var present = fs.readdirSync(SRC).filter(function (f) { return /\.js$/.test(f); }).sort();
+var present = [];
+fs.readdirSync(SRC).forEach(function (f) {
+  if (/\.js$/.test(f)) present.push(f);
+  else if (fs.statSync(path.join(SRC, f)).isDirectory()) {
+    fs.readdirSync(path.join(SRC, f)).forEach(function (g) { if (/\.js$/.test(g)) present.push(f + '/' + g); });
+  }
+});
+present.sort();
 FILES.forEach(function (f) { if (present.indexOf(f) < 0) fail('src/' + f + ' がありません'); });
 present.forEach(function (f) { if (FILES.indexOf(f) < 0) fail('src/' + f + ' が build.js の FILES に未登録です'); });
 
