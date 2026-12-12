@@ -1,0 +1,362 @@
+/* =====================================================================
+ * 特殊・魔法PvP  01_config.js
+ *   設定値 / ユーティリティ / Bloxd API アダプタ(A)
+ *
+ * 方針:
+ *  - Bloxd API の呼び出しは原則すべて A.* 経由（try/catch + 存在チェック付き）。
+ *    実行時エラーでワールドが止まらないようにする。
+ *  - 構文は ES2015 まで（?. ?? import 等は使わない）。
+ * ===================================================================== */
+
+var CFG = {
+  VERSION: '0.1.0',
+  PREFIX: '!',
+  TEST_MODE: true,             // true: CTリセット等のテスト用ボタン/コマンドを有効化
+
+  /* ロビー(安全地帯)とアリーナの座標。高さは空中に浮かせて地形と干渉させない */
+  LOBBY: { x: 0, y: 150, z: 0, r: 13, safeR: 17 },
+  ARENA: { x: 64, y: 150, z: 0, r: 22 },
+  BUILD_PER_TICK: 14,          // 1tickに実行する地形生成ジョブ数
+
+  /* ステータス */
+  STAT_TOTAL: 500,
+  STAT_MAX: 300,
+
+  /* ホットバー: 0-4=技, 8=メニュー */
+  SKILL_SLOTS: 5,
+  MENU_SLOT: 8,
+
+  /* 衝撃(applyImpulse)の全体倍率。ワールドで手応えが違うならここだけ調整 */
+  IMPULSE: 1.0,
+
+  /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
+  MESH: {
+    MODE: 'auto',        // 'auto' | 'entity' | 'block' | 'none'
+    MAX_TOTAL: 400,      // Bloxdの物理なしメッシュ上限
+    SOFT: 300,           // 超えたら自動軽量化
+    HARD: 380,           // これ以上は古い低優先度から強制削除
+    MAX_RENDER: 100,     // 描画上限(近くにあるメッシュ数の目安)
+    HIDE_DIST: 40,       // この距離外は生成しない/エンジン側でも非表示指定
+    DEFAULT_TTL: 2000,   // 既定の強制寿命(ms)
+    MAX_TTL: 9000,       // どんな指定でもこれ以上は生きない
+    BLOCK_MAX: 110,      // ブロック代替描画時の最大数
+    SPAWN_PER_TICK: 14   // 装飾メッシュの1tick生成予算
+  },
+
+  /* ---- 技エンジン(04_move_engine.js) ---- */
+  ENG: {
+    MAX_PROJ: 40, MAX_ZONES: 10, MAX_FAM_PER_OWNER: 3, MAX_SCHED: 400,
+    DT_MAX: 0.1
+  },
+
+  /* ---- 戦闘バランス ---- */
+  BAL: {
+    DMG_K: 0.6,            // ダメージ係数
+    BASE_HP: 100,          // Bloxdプレイヤー最大HPの想定値(取得できないとき)
+    MOB_HP: 260,           // ダミー/CPUモブの仮想HP(pt)
+    RESPAWN_MOB_MS: 4000
+  },
+
+  /* ---- Bloxd 上の名前(実在名のみ。使えなかった時は次候補へ自動フォールバック) ---- */
+  ITEM: {
+    phys:     ['Iron Sword', 'Stone Sword', 'Wooden Sword', 'Stick'],
+    physHigh: ['Diamond Sword', 'Gold Sword', 'Iron Sword', 'Stick'],
+    spec:     ['Bow', 'Stick'],
+    atkMagic: ['Diamond', 'Stick'],
+    support:  ['Apple', 'Stick'],
+    menu:     ['Compass', 'Stick'],
+    info:     ['Paper', 'Stick'],
+    warp:     ['Ender Pearl', 'Stick'],
+    ui:       ['Stick']
+  },
+  MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'] },
+  EFFECT: { speed: 'Speed', slow: 'Slowness', jump: 'Jump Boost', regen: 'Regeneration' },
+  SOUND: {
+    hit:   ['hitHurt'],
+    heavy: ['hitHurt'],
+    cast:  ['hitHurt'],
+    dash:  ['hitHurt'],
+    ice:   ['hitHurt'],
+    heal:  ['hitHurt']
+  }
+};
+
+/* ---------------------------------------------------------------------
+ * デバッグ記録（smoke test もここを見る）
+ * ------------------------------------------------------------------- */
+var Dbg = {
+  errors: [], errCount: 0, apiFail: {}, logs: [],
+  err: function (e, ctx) {
+    Dbg.errCount++;
+    if (Dbg.errors.length < 40) {
+      Dbg.errors.push((ctx ? '[' + ctx + '] ' : '') + (e && e.stack ? e.stack : String(e)));
+    }
+  },
+  fail: function (name) { Dbg.apiFail[name] = (Dbg.apiFail[name] || 0) + 1; },
+  log: function (s) {
+    if (Dbg.logs.length < 60) Dbg.logs.push(String(s));
+    try { if (typeof console !== 'undefined' && console.log) console.log(String(s)); } catch (e) {}
+  }
+};
+
+/* ---------------------------------------------------------------------
+ * ユーティリティ
+ * ------------------------------------------------------------------- */
+function safe(fn, fallback, ctx) {
+  try { return fn(); } catch (e) { Dbg.err(e, ctx); return fallback; }
+}
+
+var U = {
+  now: function () { return Date.now(); },
+  clamp: function (v, a, b) { return v < a ? a : (v > b ? b : v); },
+  rand: function (a, b) { return a + Math.random() * (b - a); },
+  irand: function (a, b) { return Math.floor(a + Math.random() * (b - a + 1)); },
+  pick: function (arr) { return arr[Math.floor(Math.random() * arr.length)]; },
+  r1: function (v) { return Math.round(v * 10) / 10; },
+  r0: function (v) { return Math.round(v); },
+  pad: function (s, n) { s = String(s); while (s.length < n) s += ' '; return s; }
+};
+
+/* 3Dベクトル（配列 [x,y,z]） */
+var V = {
+  arr: function (p) {
+    if (!p) return null;
+    if (typeof p.length === 'number' && p.length >= 3) return [+p[0], +p[1], +p[2]];
+    if (typeof p.x === 'number') return [p.x, p.y, p.z];
+    return null;
+  },
+  add: function (a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; },
+  sub: function (a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; },
+  mul: function (a, s) { return [a[0] * s, a[1] * s, a[2] * s]; },
+  len: function (a) { return Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); },
+  dot: function (a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; },
+  dist: function (a, b) {
+    var x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return Math.sqrt(x * x + y * y + z * z);
+  },
+  dist2: function (a, b) {
+    var x = a[0] - b[0], z = a[2] - b[2];
+    return Math.sqrt(x * x + z * z);
+  },
+  norm: function (a) {
+    var l = V.len(a);
+    if (l < 1e-6) return [0, 0, 1];
+    return [a[0] / l, a[1] / l, a[2] / l];
+  },
+  /* 水平成分だけの単位ベクトル */
+  hdir: function (a) {
+    var l = Math.sqrt(a[0] * a[0] + a[2] * a[2]);
+    if (l < 1e-6) return [0, 0, 1];
+    return [a[0] / l, 0, a[2] / l];
+  },
+  lerp: function (a, b, t) {
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  },
+  /* Y軸まわりに ang(rad) 回す */
+  rotY: function (d, ang) {
+    var c = Math.cos(ang), s = Math.sin(ang);
+    return [d[0] * c + d[2] * s, d[1], -d[0] * s + d[2] * c];
+  },
+  floor: function (a) { return [Math.floor(a[0]), Math.floor(a[1]), Math.floor(a[2])]; }
+};
+
+/* ---------------------------------------------------------------------
+ * Bloxd API アダプタ A
+ *   シグネチャが環境で違っても、ここだけ直せば全体が動くようにしてある。
+ * ------------------------------------------------------------------- */
+var A = {};
+
+A.has = function (n) { return typeof api !== 'undefined' && api && typeof api[n] === 'function'; };
+
+/* 例外を握りつぶして fallback を返す API 呼び出し */
+A.call = function (name, fallback, fn) {
+  if (!A.has(name)) { Dbg.fail(name + '(missing)'); return fallback; }
+  try { return fn(); } catch (e) { Dbg.fail(name); Dbg.err(e, name); return fallback; }
+};
+
+A.ids = function () {
+  return A.call('getPlayerIds', [], function () { return api.getPlayerIds() || []; });
+};
+
+A.pos = function (id) {
+  return A.call('getPosition', null, function () { return V.arr(api.getPosition(id)); });
+};
+
+A.setPos = function (id, p) {
+  A.call('setPosition', null, function () { api.setPosition(id, p[0], p[1], p[2]); });
+};
+
+/* 向き(単位ベクトル)。取得失敗時は +Z */
+A.facing = function (id) {
+  var info = A.call('getPlayerFacingInfo', null, function () { return api.getPlayerFacingInfo(id); });
+  var d = info ? V.arr(info.dir) : null;
+  return d ? V.norm(d) : [0, 0, 1];
+};
+
+A.eye = function (id) {
+  var info = A.call('getPlayerFacingInfo', null, function () { return api.getPlayerFacingInfo(id); });
+  var c = info ? V.arr(info.camPos) : null;
+  if (c) return c;
+  var p = A.pos(id);
+  return p ? [p[0], p[1] + 1.6, p[2]] : null;
+};
+
+A.impulse = function (id, v) {
+  var k = CFG.IMPULSE;
+  A.call('applyImpulse', null, function () { api.applyImpulse(id, v[0] * k, v[1] * k, v[2] * k); });
+};
+
+A.stop = function (id) {
+  if (A.has('setVelocity')) {
+    try { api.setVelocity(id, 0, 0, 0); } catch (e) { Dbg.fail('setVelocity'); }
+  }
+};
+
+A.health = function (id) {
+  var h = A.call('getHealth', null, function () { return api.getHealth(id); });
+  return (typeof h === 'number') ? h : null;
+};
+
+A.maxHealth = function (id) {
+  var m = A.has('getMaxHealth') ? safe(function () { return api.getMaxHealth(id); }, null) : null;
+  return (typeof m === 'number' && m > 0) ? m : CFG.BAL.BASE_HP;
+};
+
+A.alive = function (id) {
+  var h = A.health(id);
+  return h !== null && h > 0;
+};
+
+/* HP増減(delta<0でダメージ)。キル判定の帰属(src)も渡す */
+A.hpChange = function (id, delta, src) {
+  if (A.has('applyHealthChange')) {
+    try { api.applyHealthChange(id, delta, src); return; } catch (e) { Dbg.fail('applyHealthChange'); }
+  }
+  var cur = A.health(id);
+  if (cur === null) return;
+  var nv = U.clamp(cur + delta, 0, A.maxHealth(id));
+  A.call('setHealth', null, function () { api.setHealth(id, nv, src); });
+};
+
+A.effect = function (id, name, ms, level) {
+  A.call('applyEffect', null, function () {
+    api.applyEffect(id, name, ms, { inbuiltLevel: level || 1 });
+  });
+};
+
+A.msg = function (id, text, color) {
+  A.call('sendMessage', null, function () { api.sendMessage(id, text, { color: color || '#ffffff' }); });
+};
+
+A.broadcast = function (text, color) {
+  A.call('broadcastMessage', null, function () { api.broadcastMessage(text, { color: color || '#ffffff' }); });
+};
+
+/* 画面中央に出る一言。無ければチャットに出す */
+A.fly = function (id, text, color, ms) {
+  if (A.has('sendFlyingMiddleMessage')) {
+    try {
+      api.sendFlyingMiddleMessage(id, [{ str: text, style: { color: color || '#ffffff' } }], ms || 900);
+      return;
+    } catch (e) { Dbg.fail('sendFlyingMiddleMessage'); }
+  }
+  A.msg(id, text, color);
+};
+
+A.block = function (x, y, z) {
+  return A.call('getBlock', 'Air', function () { return api.getBlock(x, y, z); });
+};
+
+A.setBlock = function (x, y, z, name) {
+  return A.call('setBlock', false, function () { api.setBlock(x, y, z, name); return true; });
+};
+
+/* 矩形塗り。setBlockRect が無ければループで代替 */
+A.rect = function (x1, y1, z1, x2, y2, z2, name) {
+  if (A.has('setBlockRect')) {
+    try { api.setBlockRect([x1, y1, z1], [x2, y2, z2], name); return; } catch (e) { Dbg.fail('setBlockRect'); }
+  }
+  var x, y, z;
+  for (x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) {
+    for (y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) {
+      for (z = Math.min(z1, z2); z <= Math.max(z1, z2); z++) A.setBlock(x, y, z, name);
+    }
+  }
+};
+
+/* ブロック名が実在するか（判定手段が無ければ true 扱い） */
+A.blockOk = function (name) {
+  if (!A.has('blockNameToBlockId')) return true;
+  try { var id = api.blockNameToBlockId(name); return typeof id === 'number' && id > 0; } catch (e) { return false; }
+};
+
+A.setItem = function (id, slot, name, amount, attrs) {
+  if (!A.has('setItemSlot')) { Dbg.fail('setItemSlot(missing)'); return false; }
+  try { api.setItemSlot(id, slot, name, amount, attrs || {}); return true; }
+  catch (e) { Dbg.fail('setItemSlot'); return false; }
+};
+
+/* 候補リストを順に試して最初に成功したアイテム名を返す */
+A.setItemAny = function (id, slot, names, amount, attrs) {
+  for (var i = 0; i < names.length; i++) {
+    if (A.setItem(id, slot, names[i], amount, attrs)) return names[i];
+  }
+  return null;
+};
+
+A.clearSlot = function (id, slot) {
+  if (!A.setItem(id, slot, 'Air', 0, {})) A.call('setItemSlot', null, function () { api.setItemSlot(id, slot, 'Air'); });
+};
+
+A.selSlot = function (id) {
+  var s = A.call('getSelectedInventorySlotI', null, function () { return api.getSelectedInventorySlotI(id); });
+  return (typeof s === 'number') ? s : 0;
+};
+
+/* 効果音。失敗した候補は以後スキップ */
+var _soundDead = {};
+A.sound = function (kind, pos, vol, rate) {
+  var cands = CFG.SOUND[kind] || CFG.SOUND.hit;
+  if (!A.has('broadcastSound')) return;
+  for (var i = 0; i < cands.length; i++) {
+    var n = cands[i];
+    if (_soundDead[n]) continue;
+    try { api.broadcastSound(n, vol || 1, rate || 1, pos); return; }
+    catch (e) { _soundDead[n] = true; Dbg.fail('broadcastSound:' + n); }
+  }
+};
+
+A.spawnMob = function (kind, pos, name) {
+  var cands = CFG.MOB[kind] || CFG.MOB.dummy;
+  if (!A.has('attemptSpawnMob')) { Dbg.fail('attemptSpawnMob(missing)'); return null; }
+  for (var i = 0; i < cands.length; i++) {
+    try {
+      var id = api.attemptSpawnMob(cands[i], pos[0], pos[1], pos[2], { name: name });
+      if (id) return id;
+    } catch (e) { Dbg.fail('attemptSpawnMob'); }
+    try {
+      var id2 = api.attemptSpawnMob(cands[i], pos[0], pos[1], pos[2]);
+      if (id2) return id2;
+    } catch (e2) { Dbg.fail('attemptSpawnMob'); }
+  }
+  return null;
+};
+
+/* エンティティ/モブの確実な削除 */
+A.remove = function (id) {
+  var ok = false;
+  if (A.has('deleteEntity')) { try { api.deleteEntity(id); ok = true; } catch (e) { Dbg.fail('deleteEntity'); } }
+  if (!ok && A.has('despawnMob')) { try { api.despawnMob(id); ok = true; } catch (e2) { Dbg.fail('despawnMob'); } }
+  return ok;
+};
+
+/* メッシュエンティティ生成。
+ * 【要確認ポイント】実ワールドでシグネチャが異なる場合はこの1関数だけ直す。
+ * 失敗/不正な戻り値は 03_mesh_mgr.js が検知して自動的にブロック代替描画へ切り替える。 */
+A.createMesh = function (spec) {
+  if (!A.has('createEntity')) return null;
+  return api.createEntity(spec.pos, {
+    mesh: 'BloxdBlock', blockName: spec.block, scale: spec.size,
+    physics: false, hideDist: CFG.MESH.HIDE_DIST
+  });
+};

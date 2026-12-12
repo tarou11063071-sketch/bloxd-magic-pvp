@@ -1,0 +1,7 @@
+{
+  "name": "bloxd-magic-pvp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bloxd.io World Code: 特殊・魔法PvP",
+  "scripts": { "build": "node build.js", "test": "node tools/smoke_test.js" }
+}
