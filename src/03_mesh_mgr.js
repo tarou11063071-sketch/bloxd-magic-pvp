@@ -8,7 +8,8 @@
  *  - 300個超(SOFT)で自動軽量化: 装飾(prio0)を作らない / 寿命を半分に
  *  - 380個超(HARD)は低優先度・古い順に強制削除
  *  - 削除は A.remove()（deleteEntity）。ブロック代替描画時は Air に戻す
- *  - エンティティAPIが使えない/不正な場合は自動でブロック代替描画へ切替
+ *  - 描画方式: entity(メッシュ) → particle(playParticleEffect の光の粒。ブロックを置かない) → block(一時ブロック) の順に使える物
+ *  - エンティティAPIが使えない/不正な場合は自動でパーティクル、それも無ければブロック代替描画へ切替
  *
  *  prio: 0=装飾(軽量化時は作らない) 1=通常 2=重要(弾・陣・バリア)
  *  layer: 'core'(芯・発光) / 'shell'(外殻) / 'debris'(破片・残像) … 04b_vfx.js の演出パーツの層。
@@ -33,8 +34,9 @@ var Mesh = {
 
 Mesh.init = function () {
   var m = CFG.MESH.MODE;
-  if (m === 'auto') m = A.has('createEntity') ? 'entity' : 'block';
+  if (m === 'auto') m = A.has('createEntity') ? 'entity' : (A.has('playParticleEffect') ? 'particle' : 'block');
   if (m === 'entity' && !A.has('createEntity')) m = 'block';
+  if (m === 'particle' && !A.has('playParticleEffect')) m = 'block';
   Mesh.mode = m;
 };
 
@@ -128,6 +130,26 @@ Mesh._entFailed = function (hard) {
   }
 };
 
+/* ---- パーティクル描画: ハンドルは仮想(ワールドに物を置かない)。生成時に光の粒をはじけさせ、
+ *      動くたび(層ごとの間隔で)軌跡に粒を残す。細長いパーツは長軸に沿った箱の中から粒を出す ---- */
+Mesh.partBudget = 0;
+Mesh._emit = function (h, burst) {
+  if (Mesh.partBudget <= 0) return;
+  var F = CFG.FX, ly = h.layer || 'shell', s = h.scl, L = Math.max(s[0], s[1], s[2]);
+  var n = Math.max(1, Math.round((F.PARTICLE_N[ly] || 4) * (burst ? 1.4 : 1) * (Mesh.isLight() ? F.LIGHT_QUALITY : 1)));
+  var o = { pos: h.pos, color: h.e || h.d || '#ffffff', color2: h.d || h.e || '#ffffff', n: n,
+            size: F.PARTICLE_SIZE * U.clamp(Math.min(s[0], s[1], s[2]) * 2 + 0.4, 0.5, 2.2), power: burst ? 1.6 : 0.5 };
+  if (L >= F.SEG_MIN) {
+    var ax = s[0] === L ? [1, 0, 0] : (s[1] === L ? [0, 1, 0] : [0, 0, 1]), d = V.mul(V.rot(ax, h.rot), L * 0.5);
+    o.pos = V.sub(h.pos, d); o.pos2 = V.add(h.pos, d); o.n = Math.min(14, n + Math.round(L * 2));
+  } else o.spread = U.clamp(L * 0.5, 0.1, 1.5);
+  Mesh.partBudget--;
+  if (!A.particle(o) && A.partFail >= 5 && Mesh.mode === 'particle') {
+    Mesh.mode = 'block';
+    Dbg.log('[Mesh] パーティクルに失敗が続いたためブロック代替描画に切替');
+  }
+};
+
 /* 満杯時の追い出し。自分以下の優先度で最も低く古いものを1つ消す */
 Mesh._evict = function (prio) {
   var best = -1, bestP = 99, bestAge = 1e18;
@@ -184,6 +206,7 @@ Mesh.spawn = function (spec) {
       if (Mesh.mode !== 'block') return null;     // まだ entity モード: この1個は諦める
     }
   }
+  if (Mesh.mode === 'particle') { h.part = 0; Mesh._emit(h, true); }
   if (Mesh.mode === 'block' && h.id === null) {
     /* 置けなかった(他の演出と同じセル等): 動く予定のパーツ(moving)は生かしておき、動いた先で描く */
     if (!Mesh._raster(h) && !h.follow && !spec.moving && prio < 2) { Mesh.stat.skipped++; return null; }
@@ -214,6 +237,8 @@ Mesh.xform = function (h, pos, rot, scl) {
   if (h.id !== null) {
     if (moved) { var P = h.pos, id = h.id; A.call('setPosition', null, function () { api.setPosition(id, P[0], P[1], P[2]); }); }
     if (turned) A.meshXform(h.id, h.rot, h.scl);
+  } else if (Mesh.mode === 'particle') {
+    if (moved && ((h.part = (h.part || 0) + 1) % (CFG.FX.PARTICLE_EVERY[h.layer || 'shell'] || 2) === 0)) Mesh._emit(h, false);
   } else if (Mesh.mode === 'block') {
     Mesh._raster(h);
   }
@@ -278,6 +303,7 @@ Mesh.thin = function () {
 Mesh.update = function () {
   var t = U.now();
   Mesh.budget = CFG.MESH.SPAWN_PER_TICK;
+  Mesh.partBudget = CFG.FX.PARTICLE_PER_TICK;
   if (Mesh.retry.length) Mesh._flushRetry(10);
   var i, h;
   for (i = Mesh.h.length - 1; i >= 0; i--) {

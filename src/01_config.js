@@ -22,7 +22,7 @@ var CFG = {
 
   /* ステータス */
   STAT_TOTAL: 500,
-  STAT_MAX: 300,
+  STAT_MAX: 200,
 
   /* ホットバー: 0-4=技, 8=メニュー */
   SKILL_SLOTS: 5,
@@ -117,7 +117,7 @@ var CFG = {
 
   /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
   MESH: {
-    MODE: 'auto',        // 'auto' | 'entity' | 'block' | 'none'
+    MODE: 'auto',        // 'auto'(entity → particle → block の順に使える物) | 'entity' | 'particle' | 'block' | 'none'
     MAX_TOTAL: 400,      // Bloxdの物理なしメッシュ上限
     SOFT: 300,           // 超えたら自動軽量化
     HARD: 380,           // これ以上は古い低優先度から強制削除
@@ -149,8 +149,19 @@ var CFG = {
     /* 実在が確認できていないエンティティ変形API(有れば使う・無ければ位置だけ動かす) */
     ENT_ROT: ['setEntityRotation', 'setEntityHeading'],
     ENT_SCALE: ['setEntityScale', 'setEntityMeshScale'],
-    SHAKE_API: ['shakeCamera', 'setCameraShake']
+    SHAKE_API: ['shakeCamera', 'setCameraShake'],
+    /* ---- パーティクル描画(Mesh.mode='particle'。api.playParticleEffect で光の粒として描く。ブロックを置かない) ---- */
+    PARTICLE_TEX: 'generic_2',   // 粒のテクスチャ名(実機で見えなければ 'glint' 等に変える)
+    PARTICLE_PER_TICK: 60,       // 1tickに出す playParticleEffect の回数上限
+    PARTICLE_EVERY: { core: 1, shell: 2, debris: 3 },  // 動くパーツが何tickごとに粒を出すか
+    PARTICLE_N: { core: 7, shell: 5, debris: 3 },      // 1回に出す粒の数
+    PARTICLE_LIFE: 0.45,         // 粒の寿命(秒)
+    PARTICLE_SIZE: 0.35          // 粒の大きさの基準(パーツの大きさを掛ける)
   },
+
+  /* 頭上の体力表示: コロシアムは敵の実数値 / 大乱闘・ランクは相手の% */
+  HEAD: { EVERY_MS: 250 },
+  LOBBY_NO_ITEMS: true,          // ロビーではホットバーを空にする(操作は Bキーのショップ画面だけ)
 
   /* ---- 技エンジン(04_move_engine.js) ---- */
   ENG: {
@@ -547,6 +558,52 @@ A.shake = function (id, power, ms) {
   if (_shakeApi === undefined) _shakeApi = A._firstApi(CFG.FX.SHAKE_API);
   if (!_shakeApi) return false;
   try { api[_shakeApi](id, power, ms); return true; } catch (e) { Dbg.fail(_shakeApi); _shakeApi = null; return false; }
+};
+
+/* パーティクル(光の粒)。o = { pos, pos2(箱の対角。省略で pos 周り spread), color:'#rrggbb', color2, n, size, life, power, grav }
+ * playParticleEffect が無い/失敗が続く環境では false を返す(Mesh がブロック代替へ切り替える) */
+A._hex = function (c, a) {
+  var m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(c || '#ffffff') || [0, 'ff', 'ff', 'ff'];
+  return [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255, a];
+};
+A.partFail = 0;
+A.particle = function (o) {
+  if (!A.has('playParticleEffect') || A.partFail >= 5) return false;
+  var p = o.pos, q = o.pos2, sp = o.spread || 0.25, pw = o.power || 1.2, g = o.grav || 0;
+  var p1 = q ? [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.min(p[2], q[2])] : [p[0] - sp, p[1] - sp, p[2] - sp];
+  var p2 = q ? [Math.max(p[0], q[0]), Math.max(p[1], q[1]), Math.max(p[2], q[2])] : [p[0] + sp, p[1] + sp, p[2] + sp];
+  var c1 = A._hex(o.color, 1), c2 = A._hex(o.color2 || o.color, 1), life = o.life || CFG.FX.PARTICLE_LIFE, sz = o.size || CFG.FX.PARTICLE_SIZE;
+  try {
+    api.playParticleEffect({
+      dir1: [-1, -1, -1], dir2: [1, 1, 1], pos1: p1, pos2: p2,
+      texture: CFG.FX.PARTICLE_TEX, minLifeTime: life * 0.6, maxLifeTime: life,
+      minEmitPower: pw * 0.4, maxEmitPower: pw, minSize: sz * 0.5, maxSize: sz,
+      manualEmitCount: o.n || 4, gravity: [0, g, 0], blendMode: 1, hideDist: CFG.MESH.HIDE_DIST,
+      colorGradients: [{ timeFraction: 0, minColor: c1, maxColor: c2 }, { timeFraction: 1, minColor: [c1[0], c1[1], c1[2], 0], maxColor: [c2[0], c2[1], c2[2], 0] }],
+      velocityGradients: [{ timeFraction: 0, factor: 1, factor2: 1 }, { timeFraction: 1, factor: 0.3, factor2: 0.3 }]
+    });
+    A.partFail = 0;
+    return true;
+  } catch (e) { A.partFail++; Dbg.fail('playParticleEffect'); return false; }
+};
+
+/* 頭上の名札(体力表示)。viewer にだけ見える。API名は未確認なので候補を順に試し、全部ダメなら false */
+var _tagApi;
+A.headTag = function (viewer, target, text, color) {
+  var info = text === null ? null : { content: [{ str: text, style: { color: color || '#ffffff' } }] };
+  if (_tagApi === undefined) _tagApi = A.has('setOtherEntitySetting') ? 'other' : (A.has('setMobSetting') ? 'mob' : null);
+  if (_tagApi === 'other') {
+    try { api.setOtherEntitySetting(viewer, target, 'nameTagInfo', info); return true; } catch (e) { Dbg.fail('setOtherEntitySetting'); _tagApi = A.has('setMobSetting') ? 'mob' : null; }
+  }
+  if (_tagApi === 'mob' && text !== null && !Players[target]) {
+    try { api.setMobSetting(target, 'name', text); return true; } catch (e2) { Dbg.fail('setMobSetting'); }
+  }
+  return false;
+};
+
+/* ロビー用: ブロック変更不可(PvPはエンジン側で無効)。サバイバル+アドベンチャーはバトル参加時に A.survivalAdventure */
+A.lobbyMode = function (id) {
+  A.call('setClientOptions', null, function () { api.setClientOptions(id, { canChange: false }); });
 };
 
 /* ---- 入室時の初期化(インベントリ全削除 / サバイバル+アドベンチャー) ---- */

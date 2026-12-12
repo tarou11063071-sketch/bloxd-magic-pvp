@@ -190,7 +190,11 @@ UI.setMode = function (P, mode, silent) {
   }
 };
 
+/* ロビーでは手持ちを空にする(操作は Bキーのショップ画面だけ) */
+UI.bare = function (P) { return CFG.LOBBY_NO_ITEMS && P.mode === 'lobby' && P.ui.mode === 'battle'; };
+
 UI.renderBattle = function (P) {
+  if (UI.bare(P)) { UI.clear(P, 0, 9); return; }
   var s, T = TYPE_BY_ID[P.type], lobby = P.mode === 'lobby';
   for (s = 0; s < CFG.SKILL_SLOTS; s++) UI.drawMove(P, s);
   UI.put(P, 5, CFG.ITEM.info, 1, T.name + ' | ' + Eco.fmt(P.coins) + 'コイン | ' + Rank.name(P.pts),
@@ -287,7 +291,7 @@ UI.syncCooldowns = function () {
   var t = U.now();
   for (var id in Players) {
     var P = Players[id];
-    if (P.ui.mode !== 'battle') continue;
+    if (P.ui.mode !== 'battle' || UI.bare(P)) continue;
     for (var s = 0; s < CFG.SKILL_SLOTS; s++) {
       var mid = P.slots[s];
       if (!mid) continue;
@@ -321,6 +325,7 @@ UI.click = function (id, slot) {
   var P = Players[id];
   if (!P) return;
   var m = P.ui.mode;
+  if (UI.bare(P)) return;
 
   if (m === 'battle') {
     if (slot >= 0 && slot < CFG.SKILL_SLOTS) { Eng.cast(id, slot); return; }

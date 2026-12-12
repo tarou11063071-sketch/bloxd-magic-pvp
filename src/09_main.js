@@ -291,7 +291,7 @@ onPlayerJoin = function (playerId, fromGameReset) {
     /* ① 保存データを読んでから(セーブアイテムはインベントリにある) ② 全アイテム削除 ③ サバイバル+アドベンチャー化 */
     var P = Game.newPlayer(playerId);
     A.clearInv(playerId);
-    A.survivalAdventure(playerId);
+    A.lobbyMode(playerId);                     // サバイバル+アドベンチャーはバトル参加時(Mode.set)
     A.healFull(playerId);
     Game.toLobby(playerId);
     if (!Game.built && !Game.building && Game.tries === 0) Game.queueBuild();
@@ -305,7 +305,7 @@ onPlayerJoin = function (playerId, fromGameReset) {
       A.msg(playerId, '★ おかえり！ セーブデータを読み込んだ  コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / 所持技' + P.moves.length, '#ffe070');
     }
     A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/コロシアム(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=コロシアム 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
+    A.msg(playerId, 'ロビーでは手持ちは空。全部 Bキーの画面で操作(開かない時は !menu)。バトル中は 技=1〜5番を選んで右クリック / !help', '#cfe8ff');
   }, null, 'onPlayerJoin');
 };
 
@@ -314,6 +314,7 @@ onPlayerLeave = function (playerId, serverIsShuttingDown) {
     var P = Players[playerId];
     if (P) { Mode.leave(P); Store.save(P, true); }
     Eng.purge(playerId);
+    Head.forget(playerId);
     delete Players[playerId];
     delete Store.last[playerId];
   }, null, 'onPlayerLeave');
@@ -348,6 +349,10 @@ onPlayerDamagingOtherPlayer = function (attackingPlayer, damagedPlayer, damageDe
   return 'preventDamage';
 };
 onPlayerDamagingMob = function (playerId, mobId, damageDealt, withItem) {
+  return 'preventDamage';
+};
+/* コロシアムの敵(ゾンビ等)の素の近接攻撃も無効。敵のダメージは技(Mobs.attack / 予告攻撃)だけ */
+onMobDamagingPlayer = function (attackingMob, damagedPlayer, damageDealt, withItem) {
   return 'preventDamage';
 };
 
@@ -393,4 +398,5 @@ tick = function (ms) {
     Game.lastHotbar = t;
     for (var id in Players) if (Players[id].ui.mode === 'battle') safe(function () { UI.renderBattle(Players[id]); }, null, 'hotbar');
   }
+  if (t - (Game.lastHead || 0) >= CFG.HEAD.EVERY_MS) { Game.lastHead = t; safe(Head.update, null, 'head'); }
 };

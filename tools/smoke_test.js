@@ -115,6 +115,16 @@ function makeWorld(opts) {
       return id;
     };
   }
+  if (opts.particle) {
+    W.particles = 0; W.tags = {}; W.gameMode = {};
+    impl.playParticleEffect = function (o) {
+      if (!o || !o.pos1 || !o.pos2 || !(o.manualEmitCount > 0) || !o.colorGradients) throw new Error('bad particle opts');
+      [o.pos1, o.pos2].forEach(function (p) { if (!p.every(isFinite)) throw new Error('particle NaN'); });
+      W.particles++;
+    };
+    impl.setOtherEntitySetting = function (viewer, target, key, val) { if (key === 'nameTagInfo') W.tags[viewer + '>' + target] = val ? val.content[0].str : null; };
+    impl.setGameMode = function (id, m) { W.gameMode[id] = m; };
+  }
   var api = {};
   Object.keys(impl).forEach(function (k) {
     api[k] = function () {
@@ -254,7 +264,9 @@ function run(code) {
     check(c.__eval('Mobs.list.length') === 10, tag + '練習用ダミー10体 (実際 ' + c.__eval('Mobs.list.length') + ')');
     check(c.__eval('Mobs.list.filter(function(m){return !m.dead;}).length') === 10, tag + 'モブが全て生存していない');
     check(c.__eval('Mesh.mode') === mode.name, tag + 'メッシュモード ' + c.__eval('Mesh.mode'));
+    c.__eval('Players.p1.mode="brawl"; UI.render(Players.p1);');
     check(W.items['p1:8'] && W.items['p1:8'].name === 'Stick', tag + '無効アイテム(Compass)のフォールバック(Stick)が働いていない: ' + JSON.stringify(W.items['p1:8']));
+    c.__eval('Players.p1.mode="lobby"; UI.render(Players.p1);');
 
     /* --- 入室時: インベントリ全削除 + サバイバル/アドベンチャー化 + 初期状態 --- */
     check((W.calls.clearInventory || 0) >= 2, tag + '入室時に clearInventory が呼ばれない');
@@ -273,6 +285,10 @@ function run(code) {
     c.__eval('Players.p1.cd={}; Players.p1.ui.mode="battle";');
     W.players.p1.sel = 0; c.onPlayerClick('p1', true);
     check(c.__eval('Object.keys(Players.p1.cd).length') === 0, tag + 'ロビーで攻撃技が発動した');
+    check(c.__eval('Eng.cast("p1", 0)') !== true && c.__eval('Object.keys(Players.p1.cd).length') === 0, tag + 'ロビーで攻撃技が発動した(直接)');
+    /* ロビーでは手持ちが空(セーブアイテムだけ) */
+    c.__eval('UI.render(Players.p1);');
+    check([0,1,2,3,4,5,6,7,8,9].every(function (k) { var it = W.items['p1:' + k]; return !it || it.name === 'Air'; }), tag + 'ロビーでホットバーにアイテムがある');
 
     /* --- 2. 全技の発動 --- */
     c.__eval('Players.p1.moves = Moves.ids(); Players.p1.mode = "brawl"; Players.p2.mode = "brawl";');
@@ -884,8 +900,8 @@ function run(code) {
     W.players.p2.hp = 100; W.players.p2.pos = [3, 151, 3];
     c.__eval('Players.p2.mode = "lobby"; Players.p2.coins = 1500; Players.p2.pts = 0; Players.p2.type = "normal"; Players.p2.moves = Moves.ids(); Players.p2.cd = {}; Players.p1.cd = {};');
     check(c.__eval('Mode.pvpOk("p1","p2")') === false, tag + 'ロビー同士でPvPが成立する');
-    W.players.p1.sel = 9; c.onPlayerClick('p1', true);           // ホットバー0番: ランクマッチ参加
-    check(c.__eval('Players.p1.queued') === true, tag + 'ホットバーからランク待機に入れない');
+    c.onPlayerBoughtShopItem('p1', 'Battle', 'b_ranked', {}, undefined);   // Bキー: ランクマッチ参加
+    check(c.__eval('Players.p1.queued') === true, tag + 'Bキーからランク待機に入れない');
     c.__tick(20);
     check(c.__eval('Players.p1.mode') === 'lobby' && c.__eval('Mode.matches.length') === 0, tag + '相手が居ないのに試合が始まる');
     c.onPlayerChat('p1', '!cancel', 'g');
@@ -982,7 +998,7 @@ function run(code) {
 
     c.__eval('Players.p1.coins = 0; Players.p1.cpuWins = 0; Players.p1.bestWave = 0; Players.p1.type = "fire"; Players.p1.cd = {}; Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
     W.players.p1.hp = 100; W.players.p1.pos = [0.5, 151, 0.5];
-    W.players.p1.sel = 6; W.T += 300; c.onPlayerClick('p1', true);            // ホットバー7番: コロシアム
+    c.onPlayerBoughtShopItem('p1', 'Battle', 'b_col', {}, undefined);        // Bキー: コロシアム
     check(c.__eval('Players.p1.mode') === 'colosseum' && !!c.__eval('Players.p1.col') && c.__eval('Players.p1.col.wave') === 1, tag + 'コロシアムを開始できない');
     var CoP = JSON.parse(c.__eval('JSON.stringify(CFG.COLOSSEUM.POS)'));
     check(Math.abs(W.players.p1.pos[0] - CoP.x) < CoP.r && Math.abs(CoP.x - 64) > 40, tag + '専用コロシアムに移動しない: ' + W.players.p1.pos);
@@ -1097,6 +1113,57 @@ function run(code) {
     notes.push(tag + 'api呼出し数: ' + Object.keys(W.calls).map(function (k) { return k + ':' + W.calls[k]; }).join(' '));
   });
 
+  /* ===== 5b. パーティクル描画 / 頭上の体力表示 / バトル参加でサバイバル / 敵の素手攻撃無効 / 能力上限200 ===== */
+  (function () {
+    var W = makeWorld({ entityMesh: false, particle: true });
+    var c = load(code, W), tag = '[particle] ';
+    W.addPlayer('p1', [0.5, 151, 0.5], [1, 0, 0]); c.onPlayerJoin('p1', false);
+    W.addPlayer('p2', [3, 151, 0.5], [0, 0, 1]); c.onPlayerJoin('p2', false);
+    c.__tick(260);
+    check(c.__eval('Mesh.mode') === 'particle', tag + 'パーティクル描画にならない: ' + c.__eval('Mesh.mode'));
+    check(W.gameMode.p1 === undefined, tag + 'ロビーでサバイバル化された');
+    /* 大乱闘: 参加でサバイバル+アドベンチャー、技の演出はブロックを置かず粒で描く */
+    c.onPlayerChat('p1', '!brawl', 'g'); c.onPlayerChat('p2', '!brawl', 'g');
+    check(W.gameMode.p1 === 'survival' && W.gameMode.p2 === 'survival', tag + 'バトル参加でサバイバルにならない');
+    check([0, 1, 2, 3, 4].every(function (k) { var it = W.items['p1:' + k]; return it && it.name !== 'Air'; }), tag + 'バトル中に技アイテムが無い');
+    c.__tick(100);
+    W.players.p2.pos = [W.players.p1.pos[0] + 4, W.players.p1.pos[1], W.players.p1.pos[2]]; W.players.p1.dir = [1, 0, 0];
+    var sb0 = W.setBlockCalls || 0, pt0 = W.particles, blk0 = JSON.stringify(W.blocks).length;
+    ['fir_01', 'wat_21', 'ele_41', 'nor_05', 'ice_30', 'gho_45'].forEach(function (mid) {
+      c.__eval('Players.p1.cd={}; Loadout.equip(Players.p1,0,"' + mid + '"); Players.p1.moves.push("' + mid + '");');
+      c.__eval('Loadout.equip(Players.p1,0,"' + mid + '"); Players.p1.cd={};');
+      W.players.p1.sel = 0; W.T += 400; c.onPlayerClick('p1', true); c.__tick(40);
+    });
+    check(W.particles - pt0 > 30, tag + '技の粒が出ない: ' + (W.particles - pt0));
+    check(c.__eval('Mesh.cellN') === 0 && JSON.stringify(W.blocks).length === blk0, tag + 'パーティクル描画なのに演出ブロックを置いた');
+    check(c.__eval('Mesh.stat.spawned') > 20, tag + 'パーツ管理(上限/TTL)が働いていない');
+    /* 命中でダメージ数値と相手の残り% / 頭上に相手の% */
+    W.msgs.length = 0;
+    c.__eval('Eng.refresh(); Combat.hit("p1","p2",Moves.byId.fir_01,60,{quiet:true,kb:0});');
+    check(W.msgs.some(function (m) { return /-\d+ ダメージ/.test(String(m)) && /残り \d+%/.test(String(m)); }), tag + '命中時にダメージ数値と残り%が出ない: ' + W.msgs.slice(-3).join(' / '));
+    c.__tick(10);
+    check(/^HP \d+%$/.test(String(W.tags['p1>p2'])) && /^HP \d+%$/.test(String(W.tags['p2>p1'])), tag + '大乱闘で相手の頭上に%が出ない: ' + JSON.stringify(W.tags));
+    /* コロシアム: 敵の頭上に実数値。ロビーに戻ると消える */
+    c.onPlayerChat('p2', '!lobby', 'g'); c.__tick(10);
+    check(W.tags['p1>p2'] === null, tag + '大乱闘を抜けた相手の表示が残る');
+    check(W.gameMode.p2 === 'survival' && (function () { var it = W.items['p2:0']; return !it || it.name === 'Air'; })(), tag + 'ロビーに戻っても手持ちが残る');
+    c.onPlayerChat('p1', '!col', 'g'); c.__tick(100);
+    var mobIds = c.__eval('Players.p1.col.mobs.map(function(m){return m.id;})');
+    c.__tick(10);
+    check(mobIds.length >= 2 && mobIds.every(function (id) { return /^\u2764 \d+ \/ \d+$/.test(String(W.tags['p1>' + id])); }), tag + 'コロシアムの敵の頭上に体力の実数値が出ない: ' + JSON.stringify(W.tags));
+    W.msgs.length = 0;
+    c.__eval('Eng.refresh(); Combat.hit("p1",Players.p1.col.mobs[0].id,Moves.byId.fir_01,40,{quiet:true,kb:0});');
+    check(W.msgs.some(function (m) { return /残り \d+\/\d+/.test(String(m)); }), tag + 'コロシアムで残り体力の実数値が出ない');
+    /* 敵/素手の直接攻撃は無効(ダメージは技だけ) */
+    check(c.onMobDamagingPlayer(mobIds[0], 'p1', 5, 'Air') === 'preventDamage' && c.onPlayerDamagingMob('p1', mobIds[0], 5, 'Air') === 'preventDamage', tag + '技以外の攻撃が通る');
+    /* 能力の上限 200 */
+    c.onPlayerChat('p1', '!exit', 'g');
+    c.__eval('Players.p1.stats = {hp:0,atk:0,spa:0,mag:0,def:0,spd:0}; StatUtil.add(Players.p1.stats, "atk", 999);');
+    check(c.__eval('Players.p1.stats.atk') === 200 && c.__eval('CFG.STAT_MAX') === 200, tag + '能力の上限が200でない');
+    check(c.__eval('Object.keys(STAT_PRESETS).every(function(k){var p=STAT_PRESETS[k];return STAT_KEYS.every(function(s){return p[s]<=200;});})'), tag + 'プリセットが上限200を超える');
+    check(c.__eval('Dbg.errors.length') === 0, tag + '実行時エラー: ' + c.__eval('Dbg.errors.slice(0,3).join("\\n")'));
+  })();
+
   /* ===== 6. 耐障害: 全API例外 / 主要APIが存在しない ===== */
   [{ hostile: true, label: '全API例外' },
    { missing: ['createEntity', 'deleteEntity', 'applyHealthChange', 'setBlockRect', 'getMaxHealth', 'broadcastSound', 'sendFlyingMiddleMessage', 'setVelocity', 'getEntityName'], label: '一部API欠落' },
@@ -1119,7 +1186,7 @@ function run(code) {
     }
   });
 
-  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / 演出(12モチーフ・3段階フェーズ・補間アニメ・ヒット手応え・大量発動の上限/コア保護) / 技のバリエーション(追加効果28種・挙動フラグ9種・説明文の重複なし) / 技検索UI(検索・絞り込み・並び替え・図鑑・!search/!info/!equip技名) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
+  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / 演出(12モチーフ・3段階フェーズ・補間アニメ・ヒット手応え・大量発動の上限/コア保護) / 技のバリエーション(追加効果28種・挙動フラグ9種・説明文の重複なし) / 技検索UI(検索・絞り込み・並び替え・図鑑・!search/!info/!equip技名) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI(ロビーは手持ち空) / パーティクル描画・頭上の体力表示・バトル参加でサバイバル・能力上限200 / メッシュ上限・TTL・hideDist / 耐障害3種';
   return { ok: failures.length === 0, failures: failures, notes: notes, summary: summary };
 }
 

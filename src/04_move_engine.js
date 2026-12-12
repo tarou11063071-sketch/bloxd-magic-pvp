@@ -153,6 +153,13 @@ Ent.stat = function (id, key) {
   return v * Status.mult(id, key);
 };
 
+/* 残り体力の表示: コロシアムの敵(とダミー)は実数値、プレイヤーは% */
+Ent.hpText = function (id) {
+  var m = Mobs.byId[id];
+  if (m) return '残り ' + Math.max(0, Math.ceil(m.hp)) + '/' + Math.ceil(m.max);
+  return '残り ' + U.r0(Ent.hpRatio(id) * 100) + '%';
+};
+
 Ent.hpRatio = function (id) {
   if (Players[id]) {
     var h = A.health(id);
@@ -454,11 +461,12 @@ Combat.hit = function (src, tgt, mv, power, opt) {
   if (tc) safe(function () { Vfx.onHit(mv, src, tc, tm, stab > 1); }, null, 'vfx.hit');
 
   /* 通知: ダメージ数値 + ばつぐん/いまひとつ + タイプ一致 を即座に返す */
-  if (!opt.quiet || tm !== 1 || tags.length) {
+  /* 実際に当たったら必ず数値を出す(連撃は間引き)。残りはコロシアムの敵=実数値 / それ以外=% */
+  if (Players[src] && (pts > 0.01 || blocked)) {
     var lab = Chart.label(tm);
-    var txt = (lab ? lab + ' ' : '') + (stab > 1 ? '[タイプ一致] ' : '') + (blocked ? 'バリア吸収 ' : '') + '-' + U.r0(pts) +
-              (tags.length ? ' ' + tags.join(' ') : '') + '  [' + Ent.label(tgt) + ' ' + U.r0(Ent.hpRatio(tgt) * 100) + '%]';
-    Msg.toast(src, txt, tm > 1 ? '#ffe070' : (tm < 1 ? '#aab4c0' : (stab > 1 ? '#ffd0a0' : '#ffffff')), 'hit', tm !== 1 ? 120 : 380);
+    var txt = '-' + U.r0(pts) + ' ダメージ  ' + (lab ? lab + ' ' : '') + (stab > 1 ? '[タイプ一致] ' : '') + (blocked ? 'バリア吸収 ' : '') +
+              (tags.length ? tags.join(' ') + ' ' : '') + '[' + Ent.label(tgt) + ' ' + Ent.hpText(tgt) + ']';
+    Msg.toast(src, txt, tm > 1 ? '#ffe070' : (tm < 1 ? '#aab4c0' : (stab > 1 ? '#ffd0a0' : '#ffffff')), 'hit', tm !== 1 ? 120 : 220);
   }
   if (Players[tgt]) Msg.toast(tgt, '被弾 -' + U.r0(pts) + ' (' + mv.name + ')', '#ff8080', 'hurt', 600);
   return pts;

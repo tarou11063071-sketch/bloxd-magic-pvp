@@ -73,6 +73,9 @@ Mode.leave = function (P) {
 /* mode を変更(ロビー以外へ移る時は呼び出し側が移動する) */
 Mode.set = function (P, mode) {
   if (P.mode !== mode || mode === 'lobby') Mode.leave(P);
+  if (P.mode !== mode || mode === 'lobby') {
+    if (mode === 'lobby') A.lobbyMode(P.id); else A.survivalAdventure(P.id);   // バトル参加でサバイバル+アドベンチャー
+  }
   P.mode = mode;
   P.lockUntil = 0;
   UI.render(P);
@@ -85,6 +88,43 @@ Mode.requireLobby = function (P) {
     return false;
   }
   return true;
+};
+
+/* ---------------------------------------------------------------------
+ * 頭上の体力表示(見る人ごと)。コロシアム: 自分の敵の実数値 / 大乱闘・ランク: 相手の残り%
+ * ------------------------------------------------------------------- */
+var Head = { shown: {} };   // viewer -> { target: text }
+Head.want = function (P) {
+  var w = {}, i, r;
+  if (P.col) {
+    for (i = 0; i < P.col.mobs.length; i++) {
+      var m = P.col.mobs[i];
+      if (m.dead || m.gone || m.id === null) continue;
+      r = m.hp / m.max;
+      w[m.id] = { t: (m.role === 'boss' ? 'BOSS ' : '') + '\u2764 ' + Math.max(0, Math.ceil(m.hp)) + ' / ' + Math.ceil(m.max), c: r > 0.5 ? '#80ff80' : (r > 0.25 ? '#ffd040' : '#ff5050') };
+    }
+  } else if (P.mode === 'brawl' || (P.mode === 'ranked' && P.match && P.match.state !== 'done')) {
+    for (var oid in Players) {
+      var O = Players[oid];
+      if (oid === P.id || O.mode !== P.mode) continue;
+      if (P.mode === 'ranked' && O.match !== P.match) continue;
+      r = Ent.hpRatio(oid);
+      w[oid] = { t: 'HP ' + Math.round(r * 100) + '%', c: r > 0.5 ? '#80ff80' : (r > 0.25 ? '#ffd040' : '#ff5050') };
+    }
+  }
+  return w;
+};
+Head.update = function () {
+  for (var id in Players) {
+    var P = Players[id], w = Head.want(P), cur = Head.shown[id] || (Head.shown[id] = {}), k;
+    for (k in w) if (cur[k] !== w[k].t) { cur[k] = w[k].t; A.headTag(id, k, w[k].t, w[k].c); }
+    for (k in cur) if (!w[k]) { if (Players[k] || Mobs.byId[k]) A.headTag(id, k, null); delete cur[k]; }
+  }
+  for (var v in Head.shown) if (!Players[v]) delete Head.shown[v];
+};
+Head.forget = function (id) {
+  delete Head.shown[id];
+  for (var v in Head.shown) delete Head.shown[v][id];
 };
 
 /* ---------------------------------------------------------------------
