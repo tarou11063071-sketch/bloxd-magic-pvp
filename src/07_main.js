@@ -295,6 +295,7 @@ tick = function (ms) {
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
+  safe(UI.shopPump, null, 'shopPump');
   Game.watchN++;
   if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');
   if (t - Game.lastCdSync >= 500) { Game.lastCdSync = t; safe(UI.syncCooldowns, null, 'syncCd'); }

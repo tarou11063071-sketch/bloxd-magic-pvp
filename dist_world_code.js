@@ -2625,6 +2625,25 @@ var SHOP_PRESET_LABEL = {
 };
 
 UI.shopReady = false;
+UI._shopQ = [];
+
+/* 一度に大量のショップ項目を送ると "Argument too large" になるため、1tickに数個ずつ登録する */
+UI.shopEnqueue = function (id, cat, key, item) {
+  for (var i = 0; i < UI._shopQ.length; i++) {
+    var q = UI._shopQ[i];
+    if (q.id === id && q.cat === cat && q.key === key) { q.item = item; return; }
+  }
+  UI._shopQ.push({ id: id, cat: cat, key: key, item: item });
+};
+UI.shopPump = function () {
+  var n = 3;
+  while (n-- > 0 && UI._shopQ.length) {
+    var q = UI._shopQ.shift();
+    if (Players[q.id]) A.shopItem(q.id, q.cat, q.key, q.item);
+  }
+};
+UI.moveLabel = function (mv) { return '[' + mv.rank + ']' + mv.name; };
+UI.STEP_OPTS = ['+1', '+5', '+10', '+25', '+50', '-1', '-5', '-10', '-25', '-50'];
 
 UI.shopInit = function () {
   if (UI.shopReady || !A.has('createShopItemForPlayer')) return;
@@ -2655,21 +2674,22 @@ UI._typeLabel = function (T) { return T.name + '（' + T.passive.desc + '）'; }
 UI.shopBuild = function (P, only) {
   if (!UI.shopReady) return;
   var id = P.id, C = CFG.SHOP.CAT, img = CFG.SHOP.IMAGE, i, k;
+  var put = function (cat, key, item) { UI.shopEnqueue(id, cat, key, item); };
   var gate = CFG.MENU_LOBBY_ONLY ? '\n※ ロビー(安全地帯)でのみ変更できます' : '';
 
   if (!only || only === C.stats) {
     var pool = StatUtil.pool(P.stats);
     for (i = 0; i < STAT_KEYS.length; i++) {
       k = STAT_KEYS[i];
-      A.shopItem(id, C.stats, 'stat_' + k, {
+      put(C.stats, 'stat_' + k, {
         image: img, customTitle: STAT_LABEL[k] + ' : ' + P.stats[k], sortPriority: 100 - i, canBuy: true,
-        buyButtonText: '設定',
+        buyButtonText: '増減する',
         description: STAT_HELP[k] + '\n残りプール ' + pool + 'pt / 合計' + CFG.STAT_TOTAL + 'pt (1つ最大' + CFG.STAT_MAX + ')\n' +
-          '入力: 「120」=その値にする / 「+10」「-5」=増減' + gate,
-        userInput: { type: 'text', placeholderText: '例: 120 / +10 / -5' }
+          '↓ 増減量(+で増やす / -で減らす)を選んで「増減する」。減らした分はプールに戻り、他へ振れる' + gate,
+        userInput: { type: 'dropdown', dropdownOptions: UI.STEP_OPTS }
       });
     }
-    A.shopItem(id, C.stats, 'stat_preset', {
+    put(C.stats, 'stat_preset', {
       image: img, customTitle: 'プリセット', sortPriority: 50, canBuy: true, buyButtonText: '適用',
       description: '6つの配分をまとめて切り替え\n現在: ' + STAT_KEYS.map(function (x) { return STAT_LABEL[x] + P.stats[x]; }).join(' ') + gate,
       userInput: { type: 'dropdown', dropdownOptions: Object.keys(STAT_PRESETS).map(function (n) { return SHOP_PRESET_LABEL[n]; }) }
@@ -2677,17 +2697,17 @@ UI.shopBuild = function (P, only) {
   }
 
   if (!only || only === C.moves) {
-    var opts = P.moves.map(function (mid) { return moveLine(Moves.byId[mid]); });
+    var opts = P.moves.map(function (mid) { return UI.moveLabel(Moves.byId[mid]); });
     for (i = 0; i < CFG.SKILL_SLOTS; i++) {
       var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
-      A.shopItem(id, C.moves, 'slot_' + i, {
+      put(C.moves, 'slot_' + i, {
         image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + ']' : '(空)'), sortPriority: 100 - i, canBuy: true,
         buyButtonText: '装備',
         description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ 下のリストから技を選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
         userInput: { type: 'dropdown', dropdownOptions: opts }
       });
     }
-    A.shopItem(id, C.moves, 'slot_default', {
+    put(C.moves, 'slot_default', {
       image: img, customTitle: 'タイプ標準の5技に戻す', sortPriority: 10, canBuy: true, buyButtonText: '実行',
       description: TYPE_BY_ID[P.type].name + 'タイプの標準編成にリセット' + gate
     });
@@ -2695,7 +2715,7 @@ UI.shopBuild = function (P, only) {
 
   if (!only || only === C.type) {
     var T = TYPE_BY_ID[P.type];
-    A.shopItem(id, C.type, 'type_sel', {
+    put(C.type, 'type_sel', {
       image: img, customTitle: 'タイプ : ' + T.name, sortPriority: 100, canBuy: true, buyButtonText: '決定',
       description: '現在のパッシブ【' + T.passive.name + '】' + T.passive.desc + '\nタイプ一致の技は威力1.5倍。変更すると技の編成もそのタイプの標準になる\n※ ロビーでのみ変更できます',
       userInput: { type: 'dropdown', dropdownOptions: TYPES.map(UI._typeLabel) }
@@ -2703,13 +2723,13 @@ UI.shopBuild = function (P, only) {
   }
 
   if (!only || only === C.info) {
-    A.shopItem(id, C.info, 'info_status', { image: img, customTitle: '現在の状態をチャットに表示', sortPriority: 100, canBuy: true, buyButtonText: '表示',
+    put(C.info, 'info_status', { image: img, customTitle: '現在の状態をチャットに表示', sortPriority: 100, canBuy: true, buyButtonText: '表示',
       description: 'タイプ・ステータス・5枠の技を表示' });
-    A.shopItem(id, C.info, 'info_warp', { image: img, customTitle: 'ロビー ⇄ アリーナ 移動', sortPriority: 90, canBuy: true, buyButtonText: '移動',
+    put(C.info, 'info_warp', { image: img, customTitle: 'ロビー ⇄ アリーナ 移動', sortPriority: 90, canBuy: true, buyButtonText: '移動',
       description: 'ロビーは安全地帯、アリーナはダミーとCPUモブで試し撃ち' });
-    A.shopItem(id, C.info, 'info_help', { image: img, customTitle: '遊び方 / コマンド', sortPriority: 80, canBuy: true, buyButtonText: '表示', description: 'チャットにヘルプを表示' });
+    put(C.info, 'info_help', { image: img, customTitle: '遊び方 / コマンド', sortPriority: 80, canBuy: true, buyButtonText: '表示', description: 'チャットにヘルプを表示' });
     if (CFG.TEST_MODE) {
-      A.shopItem(id, C.info, 'info_cd', { image: img, customTitle: '[テスト] CTを全てリセット', sortPriority: 10, canBuy: true, buyButtonText: '実行', description: '全技のクールタイムを0に' });
+      put(C.info, 'info_cd', { image: img, customTitle: '[テスト] CTを全てリセット', sortPriority: 10, canBuy: true, buyButtonText: '実行', description: '全技のクールタイムを0に' });
     }
   }
 };
@@ -2729,10 +2749,10 @@ UI.shopBought = function (id, cat, key, item, input) {
     } else if (key.indexOf('stat_') === 0) {
       k = key.slice(5);
       if (STAT_KEYS.indexOf(k) < 0) res = '不明なステータス';
-      else if (!/^[+-]?\d+$/.test(text)) res = '数値を入力してください (例: 120 / +10 / -5)';
+      else if (!/^[+-]\d+$/.test(text)) res = '増減量(+1〜+50 / -1〜-50)を選んでください';
       else {
-        var n = parseInt(text, 10), rel = (text.charAt(0) === '+' || text.charAt(0) === '-');
-        var d = rel ? StatUtil.add(P.stats, k, n) : StatUtil.set(P.stats, k, n);
+        var n = parseInt(text, 10);
+        var d = StatUtil.add(P.stats, k, n);
         res = STAT_LABEL[k] + ' = ' + P.stats[k] + (d === 0 ? '（変化なし: 残りプール不足か上下限）' : '') + ' / 残りプール ' + StatUtil.pool(P.stats);
       }
     }
@@ -2744,7 +2764,7 @@ UI.shopBought = function (id, cat, key, item, input) {
     else if (key === 'slot_default') { Loadout.setDefault(P); res = '標準編成に戻した'; }
     else if (key.indexOf('slot_') === 0) {
       var slot = parseInt(key.slice(5), 10), found = null;
-      for (i = 0; i < P.moves.length; i++) if (moveLine(Moves.byId[P.moves[i]]) === text) found = P.moves[i];
+      for (i = 0; i < P.moves.length; i++) if (UI.moveLabel(Moves.byId[P.moves[i]]) === text) found = P.moves[i];
       if (!found) res = '技をリストから選んでください';
       else if (Loadout.equip(P, slot, found)) res = '枠' + (slot + 1) + ' に ' + Moves.byId[found].name + ' を装備';
     }
@@ -3067,6 +3087,7 @@ tick = function (ms) {
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
+  safe(UI.shopPump, null, 'shopPump');
   Game.watchN++;
   if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');
   if (t - Game.lastCdSync >= 500) { Game.lastCdSync = t; safe(UI.syncCooldowns, null, 'syncCd'); }

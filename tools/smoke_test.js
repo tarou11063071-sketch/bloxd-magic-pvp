@@ -333,7 +333,11 @@ function run(code) {
       .forEach(function (k) { check(!!sh[k], tag + 'ショップ項目が無い: ' + k); });
     check(W.shopCats && W.shopCats.Stats && W.shopCats.Moves && W.shopCats.Type, tag + 'ショップカテゴリ未設定');
     check(sh['Moves/slot_0'] && sh['Moves/slot_0'].userInput.type === 'dropdown' && sh['Moves/slot_0'].userInput.dropdownOptions.length === 52, tag + '編成ドロップダウンが全52技でない');
-    check(sh['Stats/stat_hp'].userInput.type === 'text' && sh['Stats/stat_hp'].canBuy === true, tag + 'ステータス入力欄の定義');
+    check(sh['Stats/stat_hp'].userInput.type === 'dropdown' && sh['Stats/stat_hp'].userInput.dropdownOptions.indexOf('+10') >= 0 && sh['Stats/stat_hp'].canBuy === true, tag + 'ステータス入力欄の定義');
+    var totalChars = Object.keys(sh).reduce(function (a, k) { return a + JSON.stringify(sh[k]).length; }, 0);
+    var maxItem = Object.keys(sh).reduce(function (a, k) { return Math.max(a, JSON.stringify(sh[k]).length); }, 0);
+    check(maxItem < 3500, tag + 'ショップ項目1つが大きすぎる(' + maxItem + '文字)');
+    notes.push(tag + 'ショップ項目数 ' + Object.keys(sh).length + ' / 合計 ' + totalChars + '文字 / 最大 ' + maxItem + '文字');
     var opened0 = W.shopOpened || 0;
     c.onPlayerChat('p1', '!menu', 'g');
     check((W.shopOpened || 0) > opened0, tag + '!menu でショップ(Bキー画面)が開かない');
@@ -344,35 +348,36 @@ function run(code) {
     function stat(k) { return c.__eval('Players.p1.stats.' + k); }
     buy('Stats', 'stat_atk', '+20');                          // プール0なので増えない
     check(stat('atk') === 83, tag + 'プール0でステータスが増えた: ' + stat('atk'));
-    buy('Stats', 'stat_hp', '50');                            // 83→50 でプール+33
-    check(stat('hp') === 50, tag + 'ショップで HP=50 に設定できない: ' + stat('hp'));
-    buy('Stats', 'stat_atk', '+20');
+    buy('Stats', 'stat_hp', '-25'); buy('Stats', 'stat_hp', '-5'); buy('Stats', 'stat_hp', '-1'); buy('Stats', 'stat_hp', '-1'); buy('Stats', 'stat_hp', '-1'); // 83→50
+    check(stat('hp') === 50, tag + 'ショップで HP を減らせない: ' + stat('hp'));
+    buy('Stats', 'stat_atk', '+10'); buy('Stats', 'stat_atk', '+10');
     check(stat('atk') === 103, tag + 'ショップで +20 できない: ' + stat('atk'));
-    buy('Stats', 'stat_atk', '-3');
+    buy('Stats', 'stat_atk', '-1'); buy('Stats', 'stat_atk', '-1'); buy('Stats', 'stat_atk', '-1');
     check(stat('atk') === 100, tag + 'ショップで -3 できない: ' + stat('atk'));
-    buy('Stats', 'stat_def', 'abc');
-    check(stat('def') === 84, tag + '不正入力で値が変わった');
-    buy('Stats', 'stat_spa', '9999');
+    buy('Stats', 'stat_def', '120');
+    check(stat('def') === 84, tag + '絶対値入力で値が変わった(+/-のみ受け付ける)');
+    for (var q = 0; q < 12; q++) buy('Stats', 'stat_spa', '+50');
     check(c.__eval('StatUtil.sum(Players.p1.stats)') <= 500, tag + 'ショップ操作で合計500超過');
     buy('Stats', 'stat_preset', 'tank : 耐久特化');
     check(stat('hp') === 190 && stat('spd') === 0, tag + 'プリセット tank が適用されない');
     check(c.__eval('StatUtil.sum(Players.p1.stats)') === 500, tag + 'プリセット後の合計が500でない');
-    var lab = c.__eval('moveLine(Moves.byId.f_sky)');
+    var lab = c.__eval('UI.moveLabel(Moves.byId.f_sky)');
     buy('Moves', 'slot_2', lab);
     check(c.__eval('Players.p1.slots[2]') === 'f_sky', tag + 'ショップで枠3に f_sky を装備できない');
-    buy('Moves', 'slot_4', c.__eval('moveLine(Moves.byId.f_sky)'));
+    buy('Moves', 'slot_4', lab);
     check(c.__eval('Players.p1.slots[4]') === 'f_sky' && c.__eval('Players.p1.slots.filter(function(x){return x==="f_sky";}).length') === 1, tag + '同じ技の入れ替えが働かない');
     buy('Moves', 'slot_default', undefined);
     check(c.__eval('Players.p1.slots.join(",")') === c.__eval('Moves.defaultLoadout(Players.p1.type).join(",")'), tag + '標準編成に戻らない');
     buy('Type', 'type_sel', c.__eval('UI._typeLabel(TYPE_BY_ID.grass)'));
     check(c.__eval('Players.p1.type') === 'grass', tag + 'ショップでタイプ変更できない');
     check(c.__eval('Players.p1.slots[0]') === 'g_combo', tag + 'タイプ変更後の標準編成');
+    c.__tick(30);
     check((W.shop.p1['Type/type_sel'].customTitle || '').indexOf('くさ') >= 0, tag + 'タイプ変更後にショップ表示が更新されない');
     /* ロビー限定ゲート(アリーナ内では変更不可) */
     W.players.p1.pos = [60, 151, 0];
-    buy('Stats', 'stat_hp', '10');
+    buy('Stats', 'stat_hp', '-50');
     check(stat('hp') === 190, tag + 'アリーナでステータスが変更できてしまう');
-    buy('Moves', 'slot_1', c.__eval('moveLine(Moves.byId.f_sky)'));
+    buy('Moves', 'slot_1', lab);
     check(c.__eval('Players.p1.slots[1]') !== 'f_sky', tag + 'アリーナで技の編成ができてしまう');
     buy('Type', 'type_sel', c.__eval('UI._typeLabel(TYPE_BY_ID.fire)'));
     check(c.__eval('Players.p1.type') === 'grass', tag + 'アリーナでタイプ変更できてしまう');
