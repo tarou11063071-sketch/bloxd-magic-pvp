@@ -230,6 +230,15 @@ function run(code) {
       check(kinds.length >= 15, '挙動型が15種以上 (実際 ' + kinds.length + ')');
       var used = JSON.parse(c.__eval('JSON.stringify((function(){var o={};Moves.list.forEach(function(m){o[m.kind]=1;});return Object.keys(o);})())'));
       check(used.length >= 15, '初期技で使っている挙動型が15種以上 (実際 ' + used.length + ')');
+      /* 技のバリエーション: 説明文はタイプ内で重複なし / ほぼ全ての攻撃技に追加効果か特徴 / 効果の種類 */
+      var dupDesc = c.__eval('(function(){var o={},n=0;Moves.list.forEach(function(m){var k=m.type+"|"+m.desc;if(o[k])n++;o[k]=1;});return n;})()');
+      check(dupDesc === 0, 'タイプ内で説明文が重複している: ' + dupDesc);
+      var plain = c.__eval('Moves.list.filter(function(m){return m.cat!=="support"&&m.kind!=="ohko"&&!HitFx.tags(m).length;}).length');
+      var atkN = c.__eval('Moves.list.filter(function(m){return m.cat!=="support"&&m.kind!=="ohko";}).length');
+      check(plain / atkN < 0.1, '追加効果/特徴の無い攻撃技が多すぎる: ' + plain + '/' + atkN);
+      var fxKinds = c.__eval('(function(){var o={};Moves.list.forEach(function(m){(m.fx||[]).forEach(function(f){o[f.k]=1;});for(var k in HitFx.FLAGS)if(m[k])o[k]=1;});return Object.keys(o).length;})()');
+      check(fxKinds >= 30, '追加効果/挙動フラグの種類が少ない: ' + fxKinds);
+      check(c.__eval('Moves.list.length') === 500, '技の総数が500でない');
       check(c.__eval('Dbg.errors.length') === 0, '技定義の登録エラー: ' + c.__eval('Dbg.errors.join(" | ")'));
       var passives = c.__eval('JSON.stringify(TYPES.map(function(t){return Object.keys(t.passive).filter(function(k){return k!=="name"&&k!=="desc";});}))');
       check(JSON.parse(passives).every(function (a) { return a.length >= 1; }), '全タイプに固有パッシブ');
@@ -503,7 +512,10 @@ function run(code) {
     }
 
     /* 6-4. ヒット手応え: ダメージ数値 + ばつぐん! + タイプ一致 + 2層ヒット音(低音+高音) + 連続ヒットでピッチ上昇 */
-    c.__eval('Eng.purge("p1"); Mesh.clearAll(); Players.p1.type="fire"; Players.p1.cd={}; Mobs.list.forEach(function(m){m.hp=m.max;});');
+    /* 追加効果(継続ダメージ等)で倒れているダミーを復活させてから測る */
+    c.__eval('Eng.purge("p1"); Mesh.clearAll(); Object.keys(St).forEach(function(k){delete St[k];}); Mobs.list.forEach(function(m){m.respawnAt=0;});');
+    c.__tick(3);
+    c.__eval('Players.p1.type="fire"; Players.p1.cd={}; Mobs.list.forEach(function(m){m.hp=m.max;});');
     var gIdx = ev('Mobs.list.map(function(m){return m.type;})').indexOf('grass');
     var gh = homes[gIdx], gid = c.__eval('Mobs.list[' + gIdx + '].id');
     W.players.p1.pos = [gh[0] - 2.5, gh[1], gh[2]]; W.players.p1.dir = [1, 0, 0];
@@ -613,6 +625,127 @@ function run(code) {
     check(Array.isArray(rr) && rr.length === 3 && Math.abs(rr[0]) < 2, tag + '復活地点が不正: ' + JSON.stringify(rr));
 
 
+    /* --- 7b. 技のバリエーション(追加効果・挙動フラグ)と技検索UI --- */
+    c.__eval('Players.p1.mode="colosseum"; Players.p1.moves=Moves.ids(); Players.p1.cd={}; Eng.purge("p1"); Object.keys(St).forEach(function(k){delete St[k];}); Mobs.list.forEach(function(m){m.respawnAt=0;});');
+    c.__tick(3);
+    W.players.p1.pos = [60, 151, 0.5]; W.players.p1.hp = 100;
+    var dums = ev('Mobs.list.filter(function(m){return m.kind==="dummy"&&!m.dead;}).map(function(m){return m.id;})');
+    var da = dums[0], db = dums[1];
+    W.ents[db].pos = [W.ents[da].pos[0] + 2, W.ents[da].pos[1], W.ents[da].pos[2]];       // 連鎖の確認用に隣へ
+    var fxr = ev('(function(){' +
+      'Eng.refresh(); var a=Mobs.byId["' + da + '"], b=Mobs.byId["' + db + '"]; var r={};' +
+      'var mk=function(fx,ex){var o={id:"t_fx",name:"テスト",type:"normal",cat:"phys",rank:"C",kind:"combo",power:50,range:3,ct:3,fx:fx};for(var k in ex)o[k]=ex[k];return o;};' +
+      'var dmg=function(m,pre){a.hp=a.max;if(pre)pre();var h=a.hp;Combat.hit("p1",a.id,m,50,{kb:0,quiet:true});var d=h-a.hp;a.hp=a.max;return d;};' +
+      'var avg=function(m,pre){var s=0;for(var i=0;i<12;i++){delete St[a.id];s+=dmg(m,pre);}return s/12;};' +
+      'var base=avg(mk(null));' +
+      'r.crit=avg(mk([{k:"crit",v:1.5}]))/base;' +
+      'r.exec=avg(mk([{k:"execute",v:2}]),function(){a.hp=a.max*0.4;})/base; r.execHi=avg(mk([{k:"execute",v:2}]))/base;' +
+      'r.hex=avg(mk([{k:"hex",v:1.8}]),function(){Status.dot(a.id,"p1",3000,"poison",5);})/base;' +
+      'r.pierce=avg(mk([{k:"pierceDef",v:60}]))/base;' +
+      'delete St[a.id]; Combat.hit("p1",a.id,mk([{k:"burn",t:3,v:7}]),50,{kb:0,quiet:true}); r.burn=!!(St[a.id]&&St[a.id].dots.burn&&St[a.id].dots.burn.pts===7);' +
+      'Combat.hit("p1",a.id,mk([{k:"slow",t:3,v:0.5}]),50,{kb:0,quiet:true}); r.slow=Status.mult(a.id,"spd")<0.6; r.ail=Status.ailing(a.id);' +
+      'delete St[a.id]; Combat.hit("p1",a.id,mk([{k:"frost",t:1.5}]),50,{kb:0,quiet:true}); r.frost=Status.isBound(a.id);' +
+      'delete St[a.id]; Status.addBuff(a.id,"atk",1.5,5000); Status.addBarrier(a.id,50,5000); Combat.hit("p1",a.id,mk([{k:"strip"}]),50,{kb:0,quiet:true}); r.strip=Status.buffCount(a.id)===0&&!Status.hasBarrier(a.id);' +
+      'delete St[a.id]; Combat.hit("p1",a.id,mk([{k:"atkDown",t:3,v:0.8},{k:"defDown",t:3,v:0.8}]),50,{kb:0,quiet:true}); r.down=Status.mult(a.id,"atk")<0.85&&Status.mult(a.id,"def")<0.85;' +
+      'delete St.p1; Combat.hit("p1",a.id,mk([{k:"selfBuff",s:"spa",v:1.3,t:5}]),50,{kb:0,quiet:true}); r.self=Status.mult("p1","spa")>1.25;' +
+      'b.hp=b.max; a.hp=a.max; Combat.hit("p1",a.id,mk([{k:"chain",n:2,v:50}]),50,{kb:0,quiet:true}); r.chain=b.hp<b.max; b.hp=b.max;' +
+      'r.dot0=a.hp; delete St[a.id]; Status.dot(a.id,"p1",3000,"curse",9); return r;})()');
+    check(fxr.crit > 1.35 && fxr.crit < 1.65, tag + '急所(1.5倍)が効かない ' + fxr.crit);
+    check(fxr.exec > 1.8 && fxr.exec < 2.2 && fxr.execHi < 1.15, tag + 'とどめ(HP半分以下で2倍)が効かない ' + fxr.exec + '/' + fxr.execHi);
+    check(fxr.hex > 1.6 && fxr.hex < 2.0, tag + 'たたり(状態異常で1.8倍)が効かない ' + fxr.hex);
+    check(fxr.pierce > 1.1, tag + '防御貫通が効かない ' + fxr.pierce);
+    check(fxr.burn && fxr.slow && fxr.ail && fxr.frost && fxr.strip && fxr.down && fxr.self && fxr.chain, tag + '追加効果(やけど/鈍足/こおり/強化解除/能力ダウン/自己強化/連鎖)が働かない ' + JSON.stringify(fxr));
+    var hpDot0 = c.__eval('Mobs.byId["' + da + '"].hp');
+    c.__tick(45);
+    check(c.__eval('Mobs.byId["' + da + '"] ? Mobs.byId["' + da + '"].hp : 0') < hpDot0, tag + 'のろい(継続ダメージ)が入らない');
+    /* 吸収・反動(プレイヤー) */
+    W.players.p1.hp = 50;
+    c.__eval('Mobs.byId["' + da + '"].hp = 99999; Combat.hit("p1","' + da + '",{id:"t",name:"t",type:"normal",cat:"phys",rank:"C",kind:"combo",power:90,range:3,ct:3,fx:[{k:"drain",v:100}]},90,{kb:0,quiet:true});');
+    check(W.players.p1.hp > 50, tag + '吸収で回復しない ' + W.players.p1.hp);
+    W.players.p1.hp = 100;
+    c.__eval('Combat.hit("p1","' + da + '",{id:"t",name:"t",type:"normal",cat:"phys",rank:"C",kind:"combo",power:90,range:3,ct:3,fx:[{k:"recoil",v:50}]},90,{kb:0,quiet:true});');
+    check(W.players.p1.hp < 100 && W.players.p1.hp >= 1, tag + '反動ダメージが入らない ' + W.players.p1.hp);
+    /* 反射バリア: 攻撃してきた相手にダメージが返る */
+    W.players.p1.hp = 100;
+    var rf = ev('(function(){var a=Mobs.byId["' + da + '"]; a.hp=a.max; Status.addBarrier("p1",500,5000); Status.get("p1").reflect={until:U.now()+5000,v:100}; Combat.hit(a.id,"p1",Moves.byId.nor_01,80,{kb:0,quiet:true}); return a.hp<a.max;})()');
+    check(rf, tag + '反射バリアが攻撃者にダメージを返さない');
+    c.__eval('delete St.p1; Object.keys(St).forEach(function(k){delete St[k];}); Mobs.list.forEach(function(m){m.hp=m.max;});');
+    /* 挙動フラグ: 先制 / 全周囲 / ブーメラン / 扇状 / ヒット&アウェイ */
+    check(c.__eval('Eng.precastMs({rank:"A",cat:"phys",quick:true})') === 0 && c.__eval('Eng.precastMs({rank:"A",cat:"phys"})') > 0, tag + '先制技に予備動作が残る');
+    var castAt = function (mid, pos, dir, ticks) {
+      W.players.p1.pos = pos.slice(); W.players.p1.dir = dir;
+      c.__eval('Players.p1.cd={}; Loadout.equip(Players.p1,0,"' + mid + '"); Players.p1.ui.mode="battle";');
+      W.players.p1.sel = 0; c.onPlayerClick('p1', true);
+      if (ticks) c.__tick(ticks);
+    };
+    var spinId = c.__eval('Moves.list.filter(function(m){return m.spin&&m.kind==="combo";})[0].id');
+    var ap = W.ents[da].pos;
+    c.__eval('Mobs.byId["' + da + '"].hp = Mobs.byId["' + da + '"].max;');
+    castAt(spinId, [ap[0] + 1.6, ap[1], ap[2]], [1, 0, 0], 40);       // 敵に背を向けたまま
+    check(c.__eval('Mobs.byId["' + da + '"].hp < Mobs.byId["' + da + '"].max'), tag + '全周囲(spin)の技が背後に当たらない: ' + spinId);
+    var boomId = c.__eval('Moves.list.filter(function(m){return m.boom;})[0].id'), sawBack = false, ended = false;
+    castAt(boomId, [ap[0] - 12, ap[1], ap[2] + 3], [1, 0, 0], 0);
+    for (var bt = 0; bt < 120 && !ended; bt++) {
+      c.__tick(1);
+      if (c.__eval('Proj.list.some(function(p){return p.boom&&p.back;})')) sawBack = true;
+      if (sawBack && !c.__eval('Proj.list.some(function(p){return p.boom;})')) ended = true;
+    }
+    check(sawBack && ended, tag + 'ブーメランが戻ってこない/消えない: ' + boomId);
+    var fanMv = ev('(function(){var m=Moves.list.filter(function(m){return m.fan&&m.rank==="C";})[0];return {id:m.id,n:m.shots};})()');
+    castAt(fanMv.id, [ap[0] - 12, ap[1], ap[2]], [1, 0, 0], 12);
+    var fanDirs = ev('Proj.list.filter(function(p){return p.mv.fan;}).map(function(p){return Math.round(Math.atan2(p.dir[2],p.dir[0])*100);})');
+    check(fanDirs.length === fanMv.n && fanDirs.filter(function (x, i) { return fanDirs.indexOf(x) === i; }).length === fanMv.n, tag + '扇状一斉射が同時に別方向へ出ない ' + JSON.stringify(fanDirs));
+    c.__tick(40);
+    var backId = c.__eval('Moves.list.filter(function(m){return m.back&&m.kind==="bolt";}).concat(Moves.list.filter(function(m){return m.back;}))[0].id');
+    castAt(backId, [ap[0] - 8, ap[1], ap[2]], [1, 0, 0], 0);
+    var bxMax = W.players.p1.pos[0];
+    for (var bk = 0; bk < 30; bk++) { c.__tick(1); bxMax = Math.max(bxMax, W.players.p1.pos[0]); }
+    check(W.players.p1.pos[0] < bxMax - 0.3, tag + 'ヒット&アウェイで後ろへ下がらない: ' + backId + ' 最前' + bxMax + '→' + W.players.p1.pos[0]);
+    c.__eval('Eng.purge("p1"); Object.keys(St).forEach(function(k){delete St[k];});');
+
+    /* 技検索UI: ショップの検索/絞り込み/並び替え/図鑑、チャット !search !info !equip(技名) */
+    W.players.p1.pos = [0.5, 151, 0.5];
+    c.onPlayerChat('p1', '!lobby', 'g'); c.__tick(5);
+    c.__eval('Players.p1.moves = Moves.ids();');
+    var sbuy = function (key, val) { c.onPlayerBoughtShopItem('p1', 'Moves', key, {}, val); c.__tick(12); };
+    var opts0 = function () { return (W.shop.p1['Moves/slot_0'].userInput || {}).dropdownOptions || []; };
+    sbuy('slot_reset', undefined);
+    sbuy('slot_filter', '全タイプ');
+    sbuy('slot_search', 'やけど');
+    var o1 = opts0();
+    check(o1.length >= 5 && o1.length <= 50 && o1.every(function (l) { return c.__eval('(function(){var t=' + JSON.stringify(l) + ';var m=Moves.list.filter(function(m){return UI.moveLabel(m)===t;})[0];return !!m&&(m.desc.indexOf("やけど")>=0||HitFx.text(m).indexOf("やけど")>=0);})()'); }), tag + '検索「やけど」の結果が正しくない ' + o1.length);
+    sbuy('slot_cat', 'ランク: A');
+    var o2 = opts0();
+    check(o2.length >= 1 && o2.length < o1.length && o2.every(function (l) { return l.indexOf('[A]') === 0; }), tag + 'ランク絞り込みが効かない ' + JSON.stringify(o2.slice(0, 3)));
+    sbuy('slot_cat', '分類: 特殊');
+    var o3 = opts0();
+    check(o3.every(function (l) { return c.__eval('Moves.list.filter(function(m){return UI.moveLabel(m)===' + JSON.stringify(l) + ';})[0].cat') === 'spec'; }), tag + '分類絞り込みが効かない');
+    sbuy('slot_reset', undefined);
+    sbuy('slot_filter', '全タイプ');
+    sbuy('slot_fx', '効果: ' + c.__eval('MoveFind.FX_GROUPS[6].name'));
+    var o4 = opts0();
+    check(o4.length >= 3 && o4.every(function (l) { return c.__eval('(function(){var m=Moves.list.filter(function(m){return UI.moveLabel(m)===' + JSON.stringify(l) + ';})[0];return !!(m.quick||m.back||m.rear||m.kind==="warp");})()'); }), tag + '効果グループ(機動)の絞り込みが効かない');
+    sbuy('slot_fx', '並び: CTが短い順');
+    var cts = opts0().map(function (l) { return c.__eval('Moves.list.filter(function(m){return UI.moveLabel(m)===' + JSON.stringify(l) + ';})[0].ct'); });
+    check(cts.every(function (x, i) { return i === 0 || cts[i - 1] <= x; }), tag + '並び替え(CTが短い順)が効かない ' + cts.join(','));
+    var pick = opts0()[1];
+    sbuy('slot_3', pick);
+    check(c.__eval('UI.moveLabel(Moves.byId[Players.p1.slots[3]])') === pick, tag + '絞り込み後のリストから装備できない');
+    W.msgs.length = 0;
+    sbuy('slot_info', '・' + c.__eval('UI.moveLabel(Moves.byId.gho_25)'));
+    check(W.msgs.some(function (m) { return String(m).indexOf('【ひとだま】') >= 0; }), tag + '技図鑑の詳細表示が出ない');
+    check((W.shop.p1['Moves/slot_search'].userInput || {}).type === 'text', tag + '検索欄がテキスト入力になっていない');
+    W.msgs.length = 0;
+    c.onPlayerChat('p1', '!search こおり 物理 A', 'g');
+    var sr = W.msgs.filter(function (m) { return /ice_\d+/.test(String(m)); });
+    check(sr.length >= 3 && sr.every(function (m) { return /\[A\]/.test(m) && /こおり・物理/.test(m); }), tag + '!search の複合条件が効かない ' + sr.length);
+    c.onPlayerChat('p1', '!equip 2 かえんほうしゃ', 'g');
+    check(c.__eval('Players.p1.slots[1]') === 'fir_26', tag + '!equip で技名指定ができない');
+    W.msgs.length = 0;
+    c.onPlayerChat('p1', '!info ギガドレイン', 'g');
+    check(W.msgs.some(function (m) { return String(m).indexOf('吸収') >= 0; }), tag + '!info で効果が表示されない');
+    sbuy('slot_reset', undefined);
+
     /* --- 8. 新機能 --- */
     c.__eval('Mobs.list.filter(function(m){return m.once;}).forEach(Mobs.drop);');
     c.onPlayerChat('p1', '!lobby', 'g');
@@ -696,7 +829,8 @@ function run(code) {
     c.__eval('Players.p1.mode = "colosseum"; Players.p1.type = "normal"; Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
     var dm = function (lv) {
       return c.__eval('(function(){var m=Mobs.list.filter(function(m){return m.type==="normal"&&m.kind==="dummy"&&!m.dead;})[0];m.hp=m.max;Eng.refresh();' +
-        'Combat.hit("p1",m.id,Moves.at(Moves.byId.nor_05,' + lv + '),Moves.at(Moves.byId.nor_05,' + lv + ').power,{kb:0,quiet:true});var d=m.max-m.hp;m.hp=m.max;return d;})()');
+        'var mv=Moves.at(Moves.byId.nor_05,' + lv + '),cp={};for(var k in mv)cp[k]=mv[k];cp.fx=null;' +      /* 急所などの乱数効果を除いて比べる */
+        'Combat.hit("p1",m.id,cp,cp.power,{kb:0,quiet:true});var d=m.max-m.hp;m.hp=m.max;return d;})()');
     };
     var dl1 = dm(1), dl5 = dm(5);
     check(dl5 / dl1 > 1.2 && dl5 / dl1 < 1.45, tag + 'Lv5の実ダメージ比 ' + (dl5 / dl1).toFixed(2));
@@ -958,7 +1092,7 @@ function run(code) {
     }
   });
 
-  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / 演出(12モチーフ・3段階フェーズ・補間アニメ・ヒット手応え・大量発動の上限/コア保護) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
+  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / 演出(12モチーフ・3段階フェーズ・補間アニメ・ヒット手応え・大量発動の上限/コア保護) / 技のバリエーション(追加効果28種・挙動フラグ9種・説明文の重複なし) / 技検索UI(検索・絞り込み・並び替え・図鑑・!search/!info/!equip技名) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
   return { ok: failures.length === 0, failures: failures, notes: notes, summary: summary };
 }
 

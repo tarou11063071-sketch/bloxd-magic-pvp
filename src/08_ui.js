@@ -14,7 +14,7 @@
 var UI = {};
 var Loadout = {};
 
-var UI_FILTERS = ['all'].concat(TYPE_IDS).concat(['phys', 'spec', 'atkMagic', 'support']);
+var UI_FILTERS = ['all'].concat(TYPE_IDS).concat(['phys', 'spec', 'atkMagic', 'support', 'r:SS', 'r:S', 'r:A', 'r:B', 'r:C']);
 var UI_STEPS = [1, 5, 10, 25];
 var UI_PER_PAGE = 5;
 
@@ -31,7 +31,112 @@ UI.filterName = function (f) {
   if (f === 'all') return '全ての技';
   if (TYPE_BY_ID[f]) return TYPE_BY_ID[f].name + 'タイプ';
   if (CATS[f]) return CATS[f].name;
+  if (f.indexOf('r:') === 0) return 'ランク' + f.slice(2);
   return f;
+};
+
+/* ---------------------------------------------------------------------
+ * 技の検索・絞り込み (ショップ/チャット/ホットバー共通)
+ *   f = { type:'all'|タイプID, cat:'all'|cat, rank:'all'|ランク, fx:効果グループ番号, sort:並び順番号, q:'検索語 (空白区切りでAND)' }
+ * ------------------------------------------------------------------- */
+var MoveFind = {};
+MoveFind.CAT_OPTS = [['all', '全分類'], ['phys', '物理'], ['spec', '特殊'], ['atkMagic', '攻撃魔法'], ['support', '補助魔法']];
+MoveFind.RANK_OPTS = ['all', 'SS', 'S', 'A', 'B', 'C'];
+MoveFind.FX_GROUPS = [
+  { name: '全ての効果' },
+  { name: '状態異常(やけど/どく/のろい/出血/まひ/こおり/鈍足/ひるみ)', ks: ['burn', 'poison', 'curse', 'bleed', 'para', 'frost', 'slow', 'flinch'] },
+  { name: '能力ダウン・強化解除', ks: ['defDown', 'atkDown', 'strip', 'steal'] },
+  { name: '吸収・回復', ks: ['drain', 'heal'], kinds: ['healZone'] },
+  { name: '威力アップ条件(急所/とどめ/たたり/倍返し/防御貫通…)', ks: ['crit', 'execute', 'hex', 'revenge', 'desperate', 'pierceDef', 'foul', 'speedy', 'gyro', 'stored', 'recoil'] },
+  { name: '位置操作(引き寄せ/打ち上げ/連鎖/全周囲/ブーメラン)', ks: ['pull', 'launch', 'chain', 'spin', 'boom', 'fan'] },
+  { name: '機動(先制/ヒット&アウェイ/ワープ)', ks: ['quick', 'back', 'rear'], kinds: ['warp'] },
+  { name: '防御・妨害(バリア/反射/拘束/能力アップ)', ks: ['reflect', 'selfBuff'], kinds: ['barrier', 'freeze', 'buff'] },
+  { name: '範囲・設置(陣/落下/召喚/貫通ビーム)', kinds: ['zone', 'skyfall', 'summon'], pierce: true }
+];
+MoveFind.SORTS = ['ランクが高い順', '威力が高い順', 'CTが短い順', '名前順', '図鑑番号順'];
+
+MoveFind.fxMatch = function (mv, gi) {
+  var g = MoveFind.FX_GROUPS[gi || 0];
+  if (!g || (!g.ks && !g.kinds && !g.pierce)) return true;
+  var i;
+  if (g.ks) {
+    for (i = 0; i < g.ks.length; i++) if (mv[g.ks[i]] || HitFx.has(mv, g.ks[i])) return true;
+  }
+  if (g.kinds && g.kinds.indexOf(mv.kind) >= 0) return true;
+  if (g.pierce && mv.kind === 'beam' && mv.pierce) return true;
+  return false;
+};
+
+/* 検索語1つ: タイプ名/ID・分類名・ランク・効果名 なら構造で、それ以外は 名前/説明/効果 の部分一致 */
+MoveFind.token = function (mv, tok) {
+  if (!tok) return true;
+  var T = TYPE_BY_ID[mv.type], up = tok.toUpperCase();
+  if (TYPE_BY_ID[tok] || TYPES.some(function (t) { return t.name === tok; })) return mv.type === tok || T.name === tok;
+  if (CATS[tok]) return mv.cat === tok;
+  if (tok === '魔法') return CATS[mv.cat].magic;
+  for (var c in CATS) if (CATS[c].name === tok) return mv.cat === c;
+  if (tok === '補助' || tok === 'サポート') return mv.cat === 'support';
+  if (RANKS[up] && /^(SS|S|A|B|C)$/.test(up)) return mv.rank === up;
+  if (tok === '所持' || tok === '未所持') return true;    // 呼び出し側で処理
+  return mv.name.indexOf(tok) >= 0 || mv.desc.indexOf(tok) >= 0 || HitFx.text(mv).indexOf(tok) >= 0 || mv.id === tok;
+};
+
+MoveFind.sort = function (list, si) {
+  var R = function (m) { return RANK_ORDER.indexOf(m.rank); }, pw = function (m) { return m.kind === 'ohko' ? 9999 : m.power; };
+  var idx = function (m) { return Moves.list.indexOf(m); };
+  var fns = [
+    function (a, b) { return R(b) - R(a) || pw(b) - pw(a) || idx(a) - idx(b); },
+    function (a, b) { return pw(b) - pw(a) || idx(a) - idx(b); },
+    function (a, b) { return a.ct - b.ct || R(b) - R(a) || idx(a) - idx(b); },
+    function (a, b) { return a.name < b.name ? -1 : (a.name > b.name ? 1 : idx(a) - idx(b)); },
+    function (a, b) { return idx(a) - idx(b); }
+  ];
+  return list.sort(fns[si || 0] || fns[0]);
+};
+
+/* pool: 技定義の配列 */
+MoveFind.run = function (pool, f) {
+  f = f || {};
+  var toks = String(f.q || '').replace(/　/g, ' ').trim().split(/\s+/).filter(function (x) { return !!x; });
+  var out = pool.filter(function (mv) {
+    if (!mv) return false;
+    if (f.type && f.type !== 'all' && mv.type !== f.type) return false;
+    if (f.cat && f.cat !== 'all' && mv.cat !== f.cat) return false;
+    if (f.rank && f.rank !== 'all' && mv.rank !== f.rank) return false;
+    if (!MoveFind.fxMatch(mv, f.fx)) return false;
+    for (var i = 0; i < toks.length; i++) if (!MoveFind.token(mv, toks[i])) return false;
+    return true;
+  });
+  return MoveFind.sort(out, f.sort);
+};
+
+/* プレイヤーのショップ絞り込み状態 */
+MoveFind.of = function (P) {
+  var u = P.ui;
+  return { type: u.mvType || P.type, cat: u.mvCat || 'all', rank: u.mvRank || 'all', fx: u.mvFx || 0, sort: u.mvSort || 0, q: u.mvQuery || '' };
+};
+MoveFind.describe = function (f) {
+  var out = [];
+  out.push(f.type === 'all' ? '全タイプ' : TYPE_BY_ID[f.type].name);
+  if (f.cat !== 'all') out.push(CATS[f.cat].name);
+  if (f.rank !== 'all') out.push('ランク' + f.rank);
+  if (f.fx) out.push(MoveFind.FX_GROUPS[f.fx].name.split('(')[0]);
+  if (f.q) out.push('「' + f.q + '」');
+  return out.join(' / ');
+};
+
+/* 技名・ID・部分一致から技を1つ特定(所持技を優先) */
+MoveFind.resolve = function (P, s) {
+  if (!s) return null;
+  if (Moves.byId[s]) return Moves.byId[s];
+  var own = function (m) { return P && P.moves.indexOf(m.id) >= 0; };
+  var ex = Moves.list.filter(function (m) { return m.name === s; });
+  if (ex.length) return ex.filter(own)[0] || ex[0];
+  var part = Moves.list.filter(function (m) { return m.name.indexOf(s) >= 0; });
+  var po = part.filter(own);
+  if (po.length === 1) return po[0];
+  if (part.length === 1) return part[0];
+  return null;
 };
 
 /* ---------------------------------------------------------------------
@@ -59,7 +164,8 @@ UI.drawMove = function (P, slot) {
   var rem = Math.ceil(((P.cd[mid] || 0) - t) / 1000);
   var amt = rem > 0 ? Math.min(rem, 64) : 1;
   var name = (slot + 1) + ':' + mv.name + ' [' + mv.rank + '] Lv' + lv + (rem > 0 ? ' CT' + rem : '');
-  var desc = moveLine(mv) + ' | ' + mv.desc + ' | 右クリックで発動';
+  var tg = HitFx.text(mv);
+  var desc = moveLine(mv) + (tg ? ' | 効果: ' + tg : '') + ' | ' + mv.desc + ' | 右クリックで発動';
   UI.put(P, slot, UI.moveItemList(mv), amt, name, desc);
 };
 
@@ -136,12 +242,8 @@ UI.renderStats = function (P) {
 /* 編成画面の候補リスト */
 UI.moveList = function (P) {
   var f = UI_FILTERS[P.ui.filter];
-  return P.moves.map(function (id) { return Moves.byId[id]; }).filter(function (mv) {
-    if (!mv) return false;
-    if (f === 'all') return true;
-    if (TYPE_BY_ID[f]) return mv.type === f;
-    return mv.cat === f;
-  });
+  var q = { type: TYPE_BY_ID[f] ? f : 'all', cat: CATS[f] ? f : 'all', rank: f.indexOf('r:') === 0 ? f.slice(2) : 'all', sort: 0 };
+  return MoveFind.run(P.moves.map(function (id) { return Moves.byId[id]; }), q);
 };
 
 UI.pageCount = function (P) { return Math.max(1, Math.ceil(UI.moveList(P).length / UI_PER_PAGE)); };
@@ -156,12 +258,12 @@ UI.renderLoadout = function (P) {
     var at = P.slots.indexOf(mv.id);
     UI.put(P, i, UI.moveItemList(mv), 1,
       moveLine(mv) + (at >= 0 ? '  ✔枠' + (at + 1) : ''),
-      mv.desc + ' | 右クリックで 枠' + (P.ui.target + 1) + ' に装備');
+      mv.desc + (HitFx.text(mv) ? ' | 効果: ' + HitFx.text(mv) : '') + ' | 右クリックで 枠' + (P.ui.target + 1) + ' に装備');
   }
   var cur = P.slots[P.ui.target] ? Moves.byId[P.slots[P.ui.target]].name : '(空)';
   UI.put(P, 5, CFG.ITEM.ui, 1, 'ページ ' + (P.ui.page + 1) + '/' + pages + ' ← 右クリックで次へ', UI.filterName(UI_FILTERS[P.ui.filter]) + ' ' + list.length + '技');
   UI.put(P, 6, CFG.ITEM.ui, 1, '装備先: 枠' + (P.ui.target + 1) + ' [' + cur + '] ← 右クリックで切替', '装備すると次の枠へ自動で進む');
-  UI.put(P, 7, CFG.ITEM.ui, 1, '絞り込み: ' + UI.filterName(UI_FILTERS[P.ui.filter]) + ' ← 右クリックで切替', 'タイプ別 / 技種別');
+  UI.put(P, 7, CFG.ITEM.ui, 1, '絞り込み: ' + UI.filterName(UI_FILTERS[P.ui.filter]) + ' ← 右クリックで切替', 'タイプ別 / 分類別 / ランク別(高い順に並ぶ)。細かい検索は !search <語>');
   UI.put(P, CFG.MENU_SLOT, CFG.ITEM.ui, 1, '← メニューに戻る', '編成は自動保存');
 };
 
@@ -318,7 +420,7 @@ UI.printHelp = function (id) {
     '!battle !ranked !brawl !col(コロシアム) !exit(退出) !cancel / !gacha <move|magic|mix> [10] / !up <枠1-5> / !coin / !rank / !save',
     '!menu = Bキーと同じ画面 / !hotbar = ホットバー型メニュー(予備)' + (CFG.MENU_LOBBY_ONLY ? ' / 変更はロビーで' : ''),
     '!status 状態  !stat <hp|atk|spa|mag|def|spd> <値>  !preset <balance|phys|spec|magic|tank|speed>',
-    '!type <タイプ名>  !moves [タイプ/種別]  !equip <枠1-5> <技ID>  !lobby  !arena',
+    '!type <タイプ名>  !moves [語]=所持技  !search <語…>=全技を検索(タイプ/物理・特殊・魔法/ランク/効果名/技名)  !info <技名>  !equip <枠1-5> <技名|ID>  !lobby  !arena',
     '合計' + CFG.STAT_TOTAL + 'ptを6ステータスに自由配分。タイプ一致の技は威力1.5倍、相性は抜群2倍/半減0.5倍(無効なし)。'
   ];
   if (CFG.TEST_MODE) lines.push('テスト: !cd (CT全リセット)  !dummies  !mesh  !debug  !clear  !give <コイン>  !load <セーブコード>');
@@ -345,25 +447,42 @@ UI.printSave = function (id) {
   A.msg(id, 'セーブコード(コイン/所持技/技Lv/タイプ/配分/ランク): ' + Store.encode(P), '#cfe8ff');
 };
 
-UI.printMoves = function (id, filter) {
+/* 技1つの詳細(チャット) */
+UI.printMoveDetail = function (id, mv) {
+  var P = Players[id];
+  var own = P && P.moves.indexOf(mv.id) >= 0, lv = own ? Lv.get(P, mv.id) : 0;
+  var col = TYPE_BY_ID[mv.type].color, tg = HitFx.text(mv);
+  A.msg(id, '【' + mv.name + '】 ' + mv.id + ' / ' + TYPE_BY_ID[mv.type].name + '・' + CATS[mv.cat].name + ' / ランク' + mv.rank + (own ? ' / 所持 Lv' + lv : ' / 未所持(ガチャで入手)'), col);
+  A.msg(id, (mv.kind === 'ohko' ? '一撃必殺' : ((mv.cat === 'support' && mv.kind !== 'freeze' ? '効果量' : '威力') + mv.power)) + ' / 範囲' + mv.range + ' / CT' + mv.ct + '秒' + (tg ? ' / 効果: ' + tg : ''), '#ffffff');
+  A.msg(id, mv.desc, '#cfe8ff');
+};
+
+/* 技の一覧/検索結果をチャットに出す。ownedOnly=true で所持技のみ */
+UI.printSearch = function (id, query, ownedOnly) {
   var P = Players[id];
   if (!P) return;
-  var list = P.moves.map(function (m) { return Moves.byId[m]; });
-  if (filter && filter !== 'all') {
-    list = list.filter(function (mv) {
-      return mv.type === filter || mv.cat === filter || TYPE_BY_ID[mv.type].name === filter || CATS[mv.cat].name === filter;
-    });
-  }
-  if (!list.length) { A.msg(id, '該当する技が無い', '#ff9a9a'); return; }
-  if (list.length > 14) {
-    A.msg(id, '所持技 ' + list.length + '個。!moves <タイプ名/物理/特殊/攻撃魔法/補助魔法> で絞り込み', '#ffffff');
+  var q = String(query || '').trim(), own = function (m) { return P.moves.indexOf(m.id) >= 0; };
+  if (q === 'all') q = '';
+  if (/(^|\s)所持(\s|$)/.test(q)) ownedOnly = true;
+  var notOwned = /(^|\s)未所持(\s|$)/.test(q);
+  var pool = Moves.list.filter(function (m) { return ownedOnly ? own(m) : (notOwned ? !own(m) : true); });
+  var list = MoveFind.run(pool, { q: q });
+  var head = (ownedOnly ? '所持技' : '全技') + (q ? '「' + q + '」' : '') + ' : ' + list.length + '件';
+  if (!list.length) { A.msg(id, head + '  該当なし。例: !search やけど / !search fire A / !search 回復 / !search 先制', '#ff9a9a'); return; }
+  A.msg(id, head + (list.length > 10 ? ' (上位10件。語を足して絞り込み: タイプ名・物理/特殊/魔法・ランク・効果名・技名の一部)' : ''), '#ffe070');
+  if (!q && list.length > 10) {
     var per = {};
     list.forEach(function (mv) { per[mv.type] = (per[mv.type] || 0) + 1; });
     A.msg(id, TYPE_IDS.map(function (t) { return TYPE_BY_ID[t].name + ':' + (per[t] || 0); }).join('  '), '#cfe8ff');
-    return;
   }
-  list.forEach(function (mv) { A.msg(id, mv.id + '  ' + moveLine(mv), TYPE_BY_ID[mv.type].color); });
+  list.slice(0, 10).forEach(function (mv) {
+    var tg = HitFx.text(mv);
+    A.msg(id, (own(mv) ? '✔' : '・') + mv.id + ' ' + moveLine(mv) + (tg ? ' 〔' + tg + '〕' : ''), TYPE_BY_ID[mv.type].color);
+  });
+  A.msg(id, '詳細: !info <技名>   装備: !equip <枠1-5> <技名 or ID>', '#aaaaaa');
 };
+
+UI.printMoves = function (id, filter) { UI.printSearch(id, filter, true); };
 
 /* ---------------------------------------------------------------------
  * チャットコマンド。処理したら true
@@ -406,13 +525,22 @@ UI.chat = function (id, text) {
     else if (!Game.inLobby(id)) A.msg(id, 'タイプ変更はロビーでのみ可能', '#ff9a9a');
     else { UI.setType(P, tid); UI.render(P); }
   }
-  else if (cmd === 'moves') UI.printMoves(id, args[0] || 'all');
+  else if (cmd === 'moves') UI.printMoves(id, args.join(' ') || 'all');
+  else if (cmd === 'search' || cmd === 'find' || cmd === 'dex') {
+    if (!args.length) A.msg(id, '使い方: !search <語…>  例: !search やけど / !search ice 物理 / !search A 先制 / !search 所持 回復', '#ff9a9a');
+    else UI.printSearch(id, args.join(' '), false);
+  }
+  else if (cmd === 'info') {
+    var im = MoveFind.resolve(P, args.join(' '));
+    if (!im) A.msg(id, '技が特定できない: ' + args.join(' ') + '  (!search で探せます)', '#ff9a9a'); else UI.printMoveDetail(id, im);
+  }
   else if (cmd === 'equip') {
-    var sl = parseInt(args[0], 10) - 1;
-    if (!(sl >= 0 && sl < CFG.SKILL_SLOTS) || !args[1]) A.msg(id, '使い方: !equip <枠1-5> <技ID>  (IDは !moves で確認)', '#ff9a9a');
+    var sl = parseInt(args[0], 10) - 1, em = MoveFind.resolve(P, args.slice(1).join(' '));
+    if (!(sl >= 0 && sl < CFG.SKILL_SLOTS) || !args[1]) A.msg(id, '使い方: !equip <枠1-5> <技名 or 技ID>  (例: !equip 2 かえんほうしゃ)', '#ff9a9a');
     else if (!UI.editOk(id, '技の編成')) { /* ロビー限定 */ }
-    else if (!Loadout.equip(P, sl, args[1])) A.msg(id, '技IDが不明/未所持: ' + args[1], '#ff9a9a');
-    else { A.msg(id, '枠' + (sl + 1) + ' に ' + Moves.byId[args[1]].name, '#ffffff'); UI.render(P); }
+    else if (!em) A.msg(id, '技が特定できない: ' + args.slice(1).join(' ') + '  (!search で探せます)', '#ff9a9a');
+    else if (!Loadout.equip(P, sl, em.id)) A.msg(id, em.name + ' は未所持です(ガチャで入手)', '#ff9a9a');
+    else { A.msg(id, '枠' + (sl + 1) + ' に ' + em.name, '#ffffff'); UI.render(P); UI.shopBuild(P, CFG.SHOP.CAT.moves); }
   }
   else if (cmd === 'lobby') {
     if (P.mode === 'ranked' && P.match && P.match.state !== 'done' && !(P.leaveAt > U.now())) { P.leaveAt = U.now() + 3000; A.msg(id, 'ランクマッチ中です。もう一度 !lobby で降参(敗北)', '#ff9a9a'); }
@@ -504,7 +632,20 @@ UI.moveLabel = function (mv) {
     Moves.list.forEach(function (m) { cnt[m.name] = (cnt[m.name] || 0) + 1; });
     UI._dup = cnt;
   }
-  return '[' + mv.rank + ']' + mv.name + (UI._dup[mv.name] > 1 ? '・' + TYPE_BY_ID[mv.type].name + CATS[mv.cat].name : '');
+  var tg = HitFx.tags(mv)[0];
+  return '[' + mv.rank + ']' + mv.name + (UI._dup[mv.name] > 1 ? '・' + TYPE_BY_ID[mv.type].name + CATS[mv.cat].name : '') +
+    ' ' + (mv.kind === 'ohko' ? '必殺' : (mv.cat === 'support' && mv.kind !== 'freeze' ? '効' : '威') + mv.power) + ' CT' + mv.ct + (tg ? ' ' + tg : '');
+};
+UI.MAX_OPTS = 45;     // ドロップダウン1つの選択肢の上限(送信サイズ対策)
+/* 分類・ランクを1つのドロップダウンで */
+UI.catRankOpts = function () {
+  return MoveFind.CAT_OPTS.map(function (c) { return '分類: ' + c[1]; }).concat(MoveFind.RANK_OPTS.map(function (r) { return 'ランク: ' + (r === 'all' ? '全ランク' : r); }));
+};
+UI.parseCatRank = function (text) {
+  var i;
+  for (i = 0; i < MoveFind.CAT_OPTS.length; i++) if (text === '分類: ' + MoveFind.CAT_OPTS[i][1]) return { cat: MoveFind.CAT_OPTS[i][0] };
+  for (i = 0; i < MoveFind.RANK_OPTS.length; i++) if (text === 'ランク: ' + (MoveFind.RANK_OPTS[i] === 'all' ? '全ランク' : MoveFind.RANK_OPTS[i])) return { rank: MoveFind.RANK_OPTS[i] };
+  return null;
 };
 UI.STEP_OPTS = ['+1', '+5', '+10', '+25', '+50', '-1', '-5', '-10', '-25', '-50'];
 
@@ -629,25 +770,53 @@ UI.shopBuild = function (P, only) {
   }
 
   if (!only || only === C.moves) {
-    /* 500技ぶんの選択肢は一度に送れないので、タイプで絞ったリスト(最大50技)から選ぶ */
-    var ft = TYPE_BY_ID[P.ui.mvType] ? P.ui.mvType : P.type;
-    var fl = P.moves.map(function (mid) { return Moves.byId[mid]; }).filter(function (m) { return m && m.type === ft; });
-    fl.sort(function (a, b) { return RANK_ORDER.indexOf(b.rank) - RANK_ORDER.indexOf(a.rank); });
-    var opts = fl.map(UI.moveLabel);
+    /* 所持技を 検索語/タイプ/分類/ランク/効果 で絞り込み、並べ替えたリスト(最大 UI.MAX_OPTS)から各枠に装備する */
+    var mf = MoveFind.of(P);
+    var owned = P.moves.map(function (mid) { return Moves.byId[mid]; });
+    var fl = MoveFind.run(owned, mf), shown = fl.slice(0, UI.MAX_OPTS);
+    var opts = shown.map(UI.moveLabel);
+    var fdesc = MoveFind.describe(mf);
+    var hitLine = '該当 ' + fl.length + '技' + (fl.length > shown.length ? '(先頭' + shown.length + '件を表示。もっと絞り込んでください)' : '');
+    put(C.moves, 'slot_search', {
+      image: img, customTitle: '① 検索 : ' + (mf.q ? '「' + mf.q + '」' : '(なし)') + '  → ' + hitLine.split('(')[0], sortPriority: 120, canBuy: true, buyButtonText: '検索',
+      description: '技名・説明・効果名で検索(空白区切りでAND)。空欄で「検索」すると解除。\n例: やけど / 回復 / 先制 / 連鎖 / かみなり / 槍 / 全周囲\n現在の絞り込み: ' + fdesc,
+      userInput: { type: 'text', placeholderText: '例: やけど 先制' }
+    });
     put(C.moves, 'slot_filter', {
-      image: img, customTitle: '① 表示するタイプ : ' + TYPE_BY_ID[ft].name + ' (所持' + fl.length + '/' + Moves.ofType(ft).length + '技)', sortPriority: 110, canBuy: true, buyButtonText: '切替',
-      description: '下の各枠の選択肢に出す技のタイプを選ぶ(所持技はランクの高い順)。別タイプの技も装備できる',
-      userInput: { type: 'dropdown', dropdownOptions: TYPES.map(function (t) { return t.name; }) }
+      image: img, customTitle: '② タイプ : ' + (mf.type === 'all' ? '全タイプ' : TYPE_BY_ID[mf.type].name), sortPriority: 115, canBuy: true, buyButtonText: '切替',
+      description: '表示する技のタイプ。別タイプの技も装備できる(タイプ一致の技は威力1.5倍)',
+      userInput: { type: 'dropdown', dropdownOptions: ['全タイプ'].concat(TYPES.map(function (t) { return t.name; })) }
+    });
+    put(C.moves, 'slot_cat', {
+      image: img, customTitle: '③ 分類 : ' + (mf.cat === 'all' ? '全分類' : CATS[mf.cat].name) + ' / ランク : ' + (mf.rank === 'all' ? '全ランク' : mf.rank), sortPriority: 114, canBuy: true, buyButtonText: '切替',
+      description: '物理=攻撃 / 特殊=特攻 / 攻撃魔法・補助魔法=魔法 のステータスで威力が決まる。ランクも同時に選べる',
+      userInput: { type: 'dropdown', dropdownOptions: UI.catRankOpts() }
+    });
+    put(C.moves, 'slot_fx', {
+      image: img, customTitle: '④ 効果 : ' + MoveFind.FX_GROUPS[mf.fx].name.split('(')[0] + ' / 並び : ' + MoveFind.SORTS[mf.sort], sortPriority: 113, canBuy: true, buyButtonText: '切替',
+      description: '追加効果・特徴で絞り込む / 並び順を変える(どちらか一方を選んで「切替」)',
+      userInput: { type: 'dropdown', dropdownOptions: MoveFind.FX_GROUPS.map(function (g) { return '効果: ' + g.name; }).concat(MoveFind.SORTS.map(function (x) { return '並び: ' + x; })) }
+    });
+    put(C.moves, 'slot_reset', {
+      image: img, customTitle: '絞り込みを全て解除 (自分のタイプ・ランク順に戻す)', sortPriority: 111, canBuy: true, buyButtonText: '解除',
+      description: '現在: ' + fdesc + '\n' + hitLine
     });
     for (i = 0; i < CFG.SKILL_SLOTS; i++) {
       var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
       put(C.moves, 'slot_' + i, {
-        image: img, customTitle: '② 枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + '] Lv' + Lv.get(P, mv.id) : '(空)'), sortPriority: 100 - i, canBuy: opts.length > 0,
+        image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + '] Lv' + Lv.get(P, mv.id) + (HitFx.tags(mv).length ? ' ' + HitFx.tags(mv)[0] : '') : '(空)'), sortPriority: 100 - i, canBuy: opts.length > 0,
         buyButtonText: '装備',
-        description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ ' + TYPE_BY_ID[ft].name + 'タイプの所持技から選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
-        userInput: { type: 'dropdown', dropdownOptions: opts.length ? opts : ['(このタイプの所持技なし)'] }
+        description: (mv ? moveLine(mv) + (HitFx.text(mv) ? '\n効果: ' + HitFx.text(mv) : '') + '\n' + mv.desc : '技が未設定') +
+          '\n↓ [' + fdesc + '] ' + hitLine + ' から選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
+        userInput: { type: 'dropdown', dropdownOptions: opts.length ? opts : ['(条件に合う所持技なし: 絞り込みを解除してください)'] }
       });
     }
+    var dex = MoveFind.run(Moves.list, mf).slice(0, UI.MAX_OPTS);
+    put(C.moves, 'slot_info', {
+      image: img, customTitle: '技図鑑 : 詳しく見る (未所持の技も表示)', sortPriority: 50, canBuy: dex.length > 0, buyButtonText: '詳細',
+      description: '同じ絞り込み条件で全500技から探す。✔=所持。選ぶと説明・威力・効果をチャットとこの画面に表示\n' + fdesc,
+      userInput: { type: 'dropdown', dropdownOptions: dex.length ? dex.map(function (m) { return (P.moves.indexOf(m.id) >= 0 ? '✔' : '・') + UI.moveLabel(m); }) : ['(該当なし)'] }
+    });
     put(C.moves, 'slot_default', {
       image: img, customTitle: 'タイプ標準の5技に戻す', sortPriority: 10, canBuy: true, buyButtonText: '実行',
       description: TYPE_BY_ID[P.type].name + 'タイプの標準編成にリセット' + gate
@@ -734,17 +903,40 @@ UI.shopBought = function (id, cat, key, item, input) {
     UI.shopBuild(P, C.stats);
   }
   else if (cat === C.moves) {
-    if (key === 'slot_filter') {
-      var ftid = null;
+    var u = P.ui;
+    if (key === 'slot_search') { u.mvQuery = text.slice(0, 40); res = text ? '「' + u.mvQuery + '」で検索 → ' + MoveFind.run(P.moves.map(function (m) { return Moves.byId[m]; }), MoveFind.of(P)).length + '技' : '検索を解除'; }
+    else if (key === 'slot_filter') {
+      var ftid = text === '全タイプ' ? 'all' : null;
       TYPES.forEach(function (T) { if (T.name === text) ftid = T.id; });
-      if (ftid) { P.ui.mvType = ftid; res = TYPE_BY_ID[ftid].name + 'タイプの技を表示'; } else res = 'タイプを選んでください';
+      if (ftid) { u.mvType = ftid; res = (ftid === 'all' ? '全タイプ' : TYPE_BY_ID[ftid].name + 'タイプ') + 'の技を表示'; } else res = 'タイプを選んでください';
+    }
+    else if (key === 'slot_cat') {
+      var cr = UI.parseCatRank(text);
+      if (!cr) res = '分類/ランクを選んでください';
+      else { if (cr.cat) u.mvCat = cr.cat; if (cr.rank) u.mvRank = cr.rank; res = '絞り込み: ' + MoveFind.describe(MoveFind.of(P)); }
+    }
+    else if (key === 'slot_fx') {
+      var fi = -1, si = -1;
+      MoveFind.FX_GROUPS.forEach(function (g, gi) { if ('効果: ' + g.name === text) fi = gi; });
+      MoveFind.SORTS.forEach(function (x, xi) { if ('並び: ' + x === text) si = xi; });
+      if (fi >= 0) { u.mvFx = fi; res = '効果で絞り込み: ' + MoveFind.FX_GROUPS[fi].name; }
+      else if (si >= 0) { u.mvSort = si; res = '並び順: ' + MoveFind.SORTS[si]; }
+      else res = '効果か並び順を選んでください';
+    }
+    else if (key === 'slot_reset') { u.mvType = null; u.mvCat = 'all'; u.mvRank = 'all'; u.mvFx = 0; u.mvSort = 0; u.mvQuery = ''; res = '絞り込みを解除した'; }
+    else if (key === 'slot_info') {
+      var dm = null, lab = text.replace(/^[✔・]/, '');
+      for (i = 0; i < Moves.list.length; i++) if (UI.moveLabel(Moves.list[i]) === lab) dm = Moves.list[i];
+      if (!dm) res = '技をリストから選んでください';
+      else { UI.printMoveDetail(id, dm); res = dm.name + ' : ' + dm.desc + (HitFx.text(dm) ? ' 〔' + HitFx.text(dm) + '〕' : ''); }
     }
     else if (!UI.editOk(id, '技の編成')) res = 'ロビーで変更してください';
     else if (key === 'slot_default') { Loadout.setDefault(P); res = '標準編成に戻した'; }
     else if (key.indexOf('slot_') === 0) {
       var slot = parseInt(key.slice(5), 10), found = null;
-      for (i = 0; i < P.moves.length; i++) if (UI.moveLabel(Moves.byId[P.moves[i]]) === text) found = P.moves[i];
-      if (!found) res = '技をリストから選んでください';
+      for (i = 0; i < P.moves.length; i++) if (Moves.byId[P.moves[i]] && UI.moveLabel(Moves.byId[P.moves[i]]) === text) found = P.moves[i];
+      if (!(slot >= 0 && slot < CFG.SKILL_SLOTS)) res = '不明な枠';
+      else if (!found) res = '技をリストから選んでください';
       else if (Loadout.equip(P, slot, found)) res = '枠' + (slot + 1) + ' に ' + Moves.byId[found].name + ' を装備';
     }
     UI.shopBuild(P, C.moves);

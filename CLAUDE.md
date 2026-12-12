@@ -20,13 +20,13 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 | `src/01_config.js` | `CFG`(全定数) / `Dbg` / `U`,`V`(数学) / **`A`(Bloxd APIアダプタ)** |
 | `src/02_types.js` | 10タイプ・相性表・固有パッシブ・ランク・ステータス式(`Calc`)・`moveLine()` |
 | `src/03_mesh_mgr.js` | **`Mesh`(メッシュ一元管理)** と `Fx`(演出ヘルパー) |
-| `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/`Sched`/**`Anim`(毎tick補間アニメ)**/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
+| `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/**`HitFx`(追加効果・挙動フラグ)**/`Sched`/**`Anim`(毎tick補間アニメ)**/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
 | `src/04b_vfx.js` | **`Vfx`(演出ライブラリ)**: 12モチーフ×バリエーション、3段階フェーズ、ヒット手応え。`VFX_MOTIFS` / `VFX_BURST` |
 | `src/05_moves_init.js` | `M`=`defineMove` と `Moves.ids/ofType/initialOwned/defaultLoadout`(技データ本体は下) |
 | `src/moves/01_normal.js … 10_ghost.js` | **全500技**(タイプごと物理20・特殊20・魔法10)。ID は `nor_01…nor_50`(`nor/fir/wat/gra/ele/ice/roc/ste/dar/gho`、1-20物理・21-40特殊・41-50魔法) |
 | `src/06_progress.js` | `Eco`(コイン) / `Gacha`(3種) / `Lv`(技Lv1〜5) / `Rank`(木〜ムーンオーブ) / `Store`(永続保存) |
 | `src/07_modes.js` | `Mode`: ランクマッチ(1vs1) / 大乱闘 / コロシアム(`Colo`: ウェーブ連戦+ボス)・会場自動検知(`Mode.venueWatch`)。PvP可否 `Mode.pvpOk` もここ |
-| `src/08_ui.js` | Bキーのショップ画面(バトル/ガチャ/技強化/編成/ステータス/タイプ/情報) / ホットバー / チャットコマンド |
+| `src/08_ui.js` | `MoveFind`(技の検索・絞り込み・並び替え) / Bキーのショップ画面(バトル/ガチャ/技強化/編成/ステータス/タイプ/情報) / ホットバー / チャットコマンド |
 | `src/09_main.js` | `Game`(ロビー・3アリーナ生成・ダミー) と Bloxd コールバック(`tick`, `onPlayerJoin`, `doPeriodicSave` …) |
 
 全ファイルは**単一スコープに結合**される（モジュール無し）。トップレベル名は一意にすること(`build.js`が重複を検出)。
@@ -73,8 +73,15 @@ Bloxd のメッシュは **物理なし400個 / 描画100個** が上限。`src/
 
 ```js
 M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B', kind:'combo',
-    power:70, range:3.5, ct:8, hits:4, animStyle: { m:'slash', v:'x', sp:1.2, n:4, bp:'x' }, desc:'説明' });
+    power:70, range:3.5, ct:8, hits:4, fin:0.4, fx:[{ k:'bleed', ch:30, t:4, v:5 }],
+    animStyle: { m:'slash', v:'x', sp:1.2, n:4, bp:'x' }, desc:'説明(同じタイプ内で他の技と重複させない)' });
 ```
+
+- **追加効果 `fx`**(最大3つ。`HitFx.DEF`): `k`=種類 `ch`=発動率%(省略で必ず) `t`=秒 `v`=強さ。連撃の途中段・陣・連射は発動率が自動で下がる。
+  - 命中後: `burn`やけど/`poison`どく/`curse`のろい/`bleed`出血(継続ダメージ、`v`=毎秒pt) `slow`鈍足 `para`まひ `frost`こおり(拘束) `flinch`ひるみ `defDown` `atkDown` `drain`吸収% `recoil`反動% `launch`打ち上げ `pull`引き寄せ `chain`連鎖(`n`体・威力`v`%) `selfBuff`(`s`=能力) `strip`強化解除 `steal`強化奪取
+  - ダメージ補正: `crit`急所 `execute`HP半分以下 `hex`状態異常の相手 `revenge`直前に被弾 `desperate`自HP4割以下 `pierceDef`防御無視% `foul`相手の攻撃力で計算 `speedy`/`gyro`素早さ差 `stored`バフ数
+- **挙動フラグ**(`HitFx.FLAGS`): `quick`(予備動作なし) `spin`(combo/dashSlash: 全周囲) `fin`(combo: 締めの一撃に威力の割合) `back`(攻撃後に跳び退く) `boom`(bolt: ブーメラン) `fan`(barrage: 扇状に同時発射・角度) `reflect`(barrier: 吸収分の%を反射) `heal`(buff/barrier: 最大HP%回復) `rear`(warp: 後退)。`HitFx.check` が kind との組み合わせを検証。
+- 技データは生成スクリプトで作っているが、手で1行足す/直す形式で問題ない。**技の総数(500)と既存の並び・ID・名前は変えない**(保存互換)。
 
 - **`animStyle` は必須**(`Vfx.check` が検証)。`m`=モチーフ(`VFX_MOTIFS` のキー。kind ごとに使えるものが決まっている) `v`=バリエーション `sp`=回転速度倍率(0.3-3) `sc`=サイズ倍率(0.5-2.5) `n`=枚数/本数(1-12) `tn`=色味(0/1/2) `sh`=カメラ揺れ `bp`=炸裂パターン(`VFX_BURST`) `u`=SSだけ1。**同じタイプ内で animStyle が完全一致する技を作らない**(スモークテストが検出)。
   - field の `heal`/`shield`/`aura` はそれぞれ `healZone`/`barrier`/`buff` 専用。
@@ -137,12 +144,14 @@ API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古�
 
 - ロビー `CFG.LOBBY`(0,150,0) / 練習場・コロシアム `CFG.ARENA`(64,150,0) / 大乱闘 `CFG.MODE.BRAWL`(140,150,0) / ランクマッチ `CFG.MODE.RANKED`(220,150,0) を空中に自動生成（地形と干渉しないよう y=150）。最初の参加者が入ると生成開始。
 - 練習場(ARENA): 10タイプのダミー(報酬なし・倒しても数秒で復活)。コロシアムはここに専用CPUを出す。
-- チャット: `!battle !ranked !cancel !brawl !cpu [easy|mid|boss] [タイプ] !gacha <move|magic|mix> [10] !up <枠> !coin !rank !save`
+- チャット: `!battle !ranked !cancel !brawl !col !exit !gacha <move|magic|mix> [10] !up <枠> !coin !rank !save`
+- 技の検索: `!search <語…>`(全技。タイプ名/ID・物理/特殊/魔法/攻撃魔法/補助魔法・ランク・効果名・技名や説明の一部をAND。`所持`/`未所持`も可) / `!moves [語]`(所持技のみ) / `!info <技名|ID>` / `!equip <枠1-5> <技名|ID>`
+- ショップ「技の編成」: ①検索欄(text) ②タイプ ③分類/ランク ④効果グループ/並び順 →絞り込んだ所持技(最大 `UI.MAX_OPTS`=45)から各枠に装備。「技図鑑」は同条件で全500技から詳細表示。状態は `P.ui.mv*`(保存しない)
 - テスト用コマンド(`CFG.TEST_MODE`): `!cd` `!dummies` `!mesh` `!debug` `!clear` `!give <コイン>` `!load <コード>`。公開時は `TEST_MODE:false`。
 
 ## スモークテスト(`tools/smoke_test.js`)が見ているもの
 
-相性表100通りを仕様と突き合わせ / 500技の内訳(各タイプ 物理20・特殊20・魔法10、ランク内訳、指定名) / ランクCT範囲 /
+相性表100通りを仕様と突き合わせ / **説明文のタイプ内重複なし・追加効果の無い攻撃技10%未満・効果の種類30以上** / 追加効果(急所/とどめ/たたり/防御貫通の倍率、やけど・のろいの継続ダメージ、鈍足/こおり/強化解除/能力ダウン/自己強化/連鎖/吸収/反動/反射バリア)と挙動フラグ(先制/全周囲/ブーメラン/扇状/ヒット&アウェイ) / 技検索UI(検索欄・ランク/分類/効果の絞り込み・CT順の並び替え・絞り込み後の装備・図鑑・`!search`複合条件・`!equip 技名`・`!info`) / 500技の内訳(各タイプ 物理20・特殊20・魔法10、ランク内訳、指定名) / ランクCT範囲 /
 **演出**: 全500技の animStyle 整合・タイプ内の完全な使い回し無し・12モチーフ全使用・指定技(ひのこ/かえんほうしゃ/だいもんじ/ふんか/一撃必殺4種)の見た目 / SSは1秒チャージ中に判定が出ない / 弾が逆回転2重キューブで毎tick補間+残像 / 12モチーフ代表技のパーツ数・補間トラック数・①②③フェーズ / ヒット表示(数値・ばつぐん・タイプ一致)と2層SE・ピッチ1.0→1.15→1.3 / S・SS大量同時発動でも上限内・コアを間引かない・最後は全消滅 /
 全500技の実発動(block モードは抜き取り)(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
 ガチャ(3種のカテゴリ/ランク確率/10連保証/重複) / 技Lv(威力・CT・効果時間・費用) / 保存(再入室で復元・改ざんコード耐性・入室時の全アイテム削除) / ランクマッチ(マッチング・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルコイン) / コロシアム(ウェーブ・ボス・退出・会場自動検知) / API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
@@ -165,5 +174,5 @@ API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古�
 
 ## 注意(実機未確認)
 
-- 出力は約295KB。貼り付け上限が不明なため、`build.js` はサイズ警告を出す。
+- 出力は約486KB。貼り付け上限が不明なため、`build.js` はサイズ警告を出す。
 - 永続保存はインベントリ30番のセーブアイテム前提(ワールドがインベントリを保存する設定が必要)。保存形式は `v:2`(所持技ビットマップ+Lv表+最高ウェーブ)。

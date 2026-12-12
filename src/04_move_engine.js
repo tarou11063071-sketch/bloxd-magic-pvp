@@ -27,15 +27,42 @@ var Status = {};
 
 Status.get = function (id) {
   var s = St[id];
-  if (!s) s = St[id] = { burn: null, bindUntil: 0, bindPos: null, barrier: null, buffs: [], invuln: 0 };
+  if (!s) s = St[id] = { burn: null, dots: {}, bindUntil: 0, bindPos: null, barrier: null, buffs: [], invuln: 0, hurtAt: 0, reflect: null };
   return s;
 };
 Status.clear = function (id) { delete St[id]; };
 
+/* バフ(mult>1)とデバフ(mult<1)は別枠で重ねがけ。同じ枠・同じ能力は上書き */
 Status.addBuff = function (id, key, mult, ms) {
-  var s = Status.get(id), t = U.now(), i;
-  for (i = s.buffs.length - 1; i >= 0; i--) if (s.buffs[i].until <= t || s.buffs[i].k === key) s.buffs.splice(i, 1);
+  var s = Status.get(id), t = U.now(), i, de = mult < 1;
+  for (i = s.buffs.length - 1; i >= 0; i--) if (s.buffs[i].until <= t || (s.buffs[i].k === key && (s.buffs[i].m < 1) === de)) s.buffs.splice(i, 1);
   s.buffs.push({ k: key, m: mult, until: t + ms });
+};
+
+/* 有効なバフ(>1)の数 / デバフ(<1)の有無 */
+Status.buffCount = function (id) {
+  var s = St[id], t = U.now(), n = 0;
+  if (!s) return 0;
+  for (var i = 0; i < s.buffs.length; i++) if (s.buffs[i].until > t && s.buffs[i].m > 1) n++;
+  return n;
+};
+/* 状態異常(継続ダメージ/拘束/能力ダウン)を受けているか */
+Status.ailing = function (id) {
+  var s = St[id], t = U.now();
+  if (!s) return false;
+  if (s.bindUntil > t) return true;
+  for (var k in s.dots) if (s.dots[k] && s.dots[k].until > t) return true;
+  for (var i = 0; i < s.buffs.length; i++) if (s.buffs[i].until > t && s.buffs[i].m < 1) return true;
+  return false;
+};
+/* 強化(バフ・バリア)を剥がす。剥がした数を返す */
+Status.strip = function (id) {
+  var s = St[id], t = U.now(), n = 0;
+  if (!s) return 0;
+  for (var i = s.buffs.length - 1; i >= 0; i--) if (s.buffs[i].m > 1 && s.buffs[i].until > t) { s.buffs.splice(i, 1); n++; }
+  if (s.barrier) { s.barrier = null; n++; }
+  if (s.reflect) s.reflect = null;
+  return n;
 };
 
 Status.mult = function (id, key) {
@@ -58,10 +85,13 @@ Status.bind = function (id, ms, pos) {
   s.bindPos = pos;
 };
 
-Status.burn = function (id, src, ms) {
-  var s = Status.get(id), t = U.now();
-  s.burn = { until: t + ms, next: t + 1000, src: src };
+/* 継続ダメージ(やけど/どく/のろい/出血)。kind ごとに1つ、上書き */
+Status.dot = function (id, src, ms, kind, pts) {
+  var s = Status.get(id), t = U.now(), k = kind || 'burn';
+  s.dots[k] = { until: t + ms, next: t + 1000, src: src, pts: pts || 5 };
+  if (k === 'burn') s.burn = s.dots[k];
 };
+Status.burn = function (id, src, ms) { Status.dot(id, src, ms, 'burn', 5); };
 
 Status.addBarrier = function (id, pts, ms) {
   var s = Status.get(id);
@@ -350,6 +380,7 @@ Combat.toReal = function (id, pts) {
 };
 
 Combat.applyDamage = function (id, pts, src, mvName) {
+  if (Ent.exists(id)) Status.get(id).hurtAt = U.now();
   if (Players[id]) {
     var killed = A.hpChange(id, -Combat.toReal(id, pts), src);
     var h = A.health(id);
@@ -378,7 +409,8 @@ Combat.hit = function (src, tgt, mv, power, opt) {
   var cat = CATS[mv.cat];
   var A_ = Ent.stat(src, cat.stat);
   var D_ = Ent.stat(tgt, 'def');
-  var pts = power * CFG.BAL.DMG_K * Calc.atkF(A_) / Calc.defF(D_) * tm * stab;
+  var fxm = HitFx.mods(src, tgt, mv, A_, D_);
+  var pts = power * CFG.BAL.DMG_K * Calc.atkF(fxm.a) / Calc.defF(fxm.d) * tm * stab * fxm.m;
 
   var sp = S ? TYPE_BY_ID[S.type].passive : null;
   if (sp) {
@@ -394,6 +426,7 @@ Combat.hit = function (src, tgt, mv, power, opt) {
   var before = pts;
   pts = Status.absorb(tgt, pts);
   var blocked = pts < before - 0.01;
+  if (blocked) HitFx.reflect(tgt, src, before - pts);
 
   var tc = null, tpos = A.pos(tgt);
   if (tpos) tc = [tpos[0], tpos[1] + 0.9, tpos[2]];
@@ -413,14 +446,18 @@ Combat.hit = function (src, tgt, mv, power, opt) {
     Status.burn(tgt, src, 3000);
   }
 
+  /* 追加効果(やけど/まひ/吸収/連鎖…) */
+  var tags = fxm.tags;
+  if ((pts > 0.01 || blocked) && mv.fx) tags = tags.concat(HitFx.after(src, tgt, mv, power, pts, opt, tpos) || []);
+
   /* 演出: 閃光+火花+2層ヒット音(連続ヒットでピッチ上昇) */
   if (tc) safe(function () { Vfx.onHit(mv, src, tc, tm, stab > 1); }, null, 'vfx.hit');
 
   /* 通知: ダメージ数値 + ばつぐん/いまひとつ + タイプ一致 を即座に返す */
-  if (!opt.quiet || tm !== 1) {
+  if (!opt.quiet || tm !== 1 || tags.length) {
     var lab = Chart.label(tm);
     var txt = (lab ? lab + ' ' : '') + (stab > 1 ? '[タイプ一致] ' : '') + (blocked ? 'バリア吸収 ' : '') + '-' + U.r0(pts) +
-              '  [' + Ent.label(tgt) + ' ' + U.r0(Ent.hpRatio(tgt) * 100) + '%]';
+              (tags.length ? ' ' + tags.join(' ') : '') + '  [' + Ent.label(tgt) + ' ' + U.r0(Ent.hpRatio(tgt) * 100) + '%]';
     Msg.toast(src, txt, tm > 1 ? '#ffe070' : (tm < 1 ? '#aab4c0' : (stab > 1 ? '#ffd0a0' : '#ffffff')), 'hit', tm !== 1 ? 120 : 380);
   }
   if (Players[tgt]) Msg.toast(tgt, '被弾 -' + U.r0(pts) + ' (' + mv.name + ')', '#ff8080', 'hurt', 600);
@@ -441,11 +478,11 @@ Combat.aoe = function (src, mv, pos, r, power, opt) {
 };
 
 /* 継続ダメージ(やけど): 防御/相性なしの固定pt */
-Combat.dot = function (id, pts, src) {
+Combat.dot = function (id, pts, src, label) {
   if (!Ent.alive(id)) return;
   var tp = A.pos(id);
   if (Players[id] && tp && Eng.inSafe(tp)) return;
-  Combat.applyDamage(id, pts, src, 'やけど');
+  Combat.applyDamage(id, pts, src, label || 'やけど');
 };
 
 /* 一撃必殺。バリア/無敵には防がれる */
@@ -473,6 +510,199 @@ Combat.ohko = function (src, tgt, mv) {
 Combat.heal = function (id, pts) {
   if (!Players[id]) return;
   A.hpChange(id, Combat.toReal(id, pts), id);
+};
+
+/* ---------------------------------------------------------------------
+ * HitFx: 技ごとの追加効果(mv.fx)と挙動フラグ
+ *   mv.fx = [{ k, ch(発動率%・省略で100), v(強さ), t(秒), n(連鎖数), s(自己強化する能力) }, ...]
+ *   mod:true の効果はダメージ計算時の補正、それ以外は命中後に発動。
+ *   連撃の途中段・陣の継続ダメージ・連射は opt.procScale で発動率が下がる。
+ * ------------------------------------------------------------------- */
+var HitFx = {};
+HitFx.DEF = {
+  burn:      { name: 'やけど',   dot: true, fxType: 'fire' },
+  poison:    { name: 'どく',     dot: true, fxType: 'grass' },
+  curse:     { name: 'のろい',   dot: true, fxType: 'ghost' },
+  bleed:     { name: '出血',     dot: true, fxType: 'dark' },
+  slow:      { name: '鈍足' },
+  para:      { name: 'まひ' },
+  frost:     { name: 'こおり' },
+  flinch:    { name: 'ひるみ' },
+  defDown:   { name: '防御ダウン' },
+  atkDown:   { name: '攻撃ダウン' },
+  drain:     { name: '吸収' },
+  recoil:    { name: '反動' },
+  launch:    { name: '打ち上げ' },
+  pull:      { name: '引き寄せ' },
+  chain:     { name: '連鎖' },
+  selfBuff:  { name: '自己強化' },
+  strip:     { name: '強化解除' },
+  steal:     { name: '強化奪取' },
+  crit:      { name: '急所',     mod: true },
+  execute:   { name: 'とどめ',   mod: true },
+  hex:       { name: 'たたり',   mod: true },
+  revenge:   { name: '倍返し',   mod: true },
+  desperate: { name: '背水',     mod: true },
+  pierceDef: { name: '防御貫通', mod: true },
+  foul:      { name: 'イカサマ', mod: true },
+  speedy:    { name: '速さ比例', mod: true },
+  gyro:      { name: '遅さ比例', mod: true },
+  stored:    { name: '強化比例', mod: true }
+};
+/* 挙動フラグ: キー → 使える kind ('*' は全て) と表示名 */
+HitFx.FLAGS = {
+  quick:   { kinds: '*', name: '先制(予備動作なし)' },
+  spin:    { kinds: ['combo', 'dashSlash'], name: '全周囲' },
+  fin:     { kinds: ['combo'], name: '渾身の締め' },
+  back:    { kinds: ['dashSlash', 'combo', 'bolt', 'barrage', 'beam', 'homing'], name: 'ヒット&アウェイ' },
+  boom:    { kinds: ['bolt'], name: 'ブーメラン' },
+  fan:     { kinds: ['barrage'], name: '扇状一斉射' },
+  reflect: { kinds: ['barrier'], name: '反射' },
+  heal:    { kinds: ['buff', 'barrier'], name: '即時回復' },
+  rear:    { kinds: ['warp'], name: '後退' }
+};
+HitFx.STAT_OK = { atk: 1, spa: 1, mag: 1, def: 1, spd: 1, all: 1 };
+
+/* 技定義の検証 */
+HitFx.check = function (d) {
+  var errs = [], k;
+  if (d.fx !== undefined) {
+    if (!Array.isArray(d.fx) || d.fx.length > 3) errs.push('fx は3つまでの配列');
+    else d.fx.forEach(function (f) {
+      if (!f || !HitFx.DEF[f.k]) errs.push('fx不明:' + (f && f.k));
+      else {
+        if (f.ch !== undefined && !(f.ch > 0 && f.ch <= 100)) errs.push('fx.ch範囲外:' + f.k);
+        if (f.k === 'selfBuff' && !HitFx.STAT_OK[f.s || 'atk']) errs.push('fx.s不正');
+      }
+    });
+  }
+  for (k in HitFx.FLAGS) {
+    if (d[k] === undefined) continue;
+    var ks = HitFx.FLAGS[k].kinds;
+    if (ks !== '*' && ks.indexOf(d.kind) < 0) errs.push(k + ' は ' + d.kind + ' に使えない');
+  }
+  if (d.fin !== undefined && !(d.fin > 0 && d.fin < 1)) errs.push('fin は 0〜1');
+  return errs;
+};
+
+HitFx.has = function (mv, k) {
+  if (!mv.fx) return null;
+  for (var i = 0; i < mv.fx.length; i++) if (mv.fx[i].k === k) return mv.fx[i];
+  return null;
+};
+
+/* 短い効果表示(UIのラベル用): "やけど30% / 先制" */
+HitFx.tags = function (mv) {
+  var out = [], i, k;
+  if (mv.fx) for (i = 0; i < mv.fx.length; i++) {
+    var f = mv.fx[i], D = HitFx.DEF[f.k];
+    out.push(D.name + (f.ch !== undefined && f.ch < 100 ? f.ch + '%' : ''));
+  }
+  for (k in HitFx.FLAGS) if (mv[k]) out.push(HitFx.FLAGS[k].name);
+  return out;
+};
+HitFx.text = function (mv) { var t = HitFx.tags(mv); return t.length ? t.join(' / ') : ''; };
+
+/* ダメージ補正: { a:攻撃側の能力値, d:防御値, m:倍率, tags:[表示] } */
+HitFx.mods = function (src, tgt, mv, A_, D_) {
+  var r = { a: A_, d: D_, m: 1, tags: [] };
+  if (!mv.fx) return r;
+  for (var i = 0; i < mv.fx.length; i++) {
+    var f = mv.fx[i], v = f.v;
+    if (!HitFx.DEF[f.k].mod) continue;
+    if (f.ch !== undefined && Math.random() * 100 >= f.ch) continue;
+    if (f.k === 'crit') { r.m *= v || 1.5; r.tags.push('急所！'); }
+    else if (f.k === 'execute') { if (Ent.hpRatio(tgt) <= 0.5) { r.m *= v || 1.5; r.tags.push('とどめ！'); } }
+    else if (f.k === 'hex') { if (Status.ailing(tgt)) { r.m *= v || 1.8; r.tags.push('たたり！'); } }
+    else if (f.k === 'revenge') { var ss = St[src]; if (ss && ss.hurtAt > U.now() - 3000) { r.m *= v || 1.6; r.tags.push('倍返し！'); } }
+    else if (f.k === 'desperate') { if (Ent.hpRatio(src) <= 0.4) { r.m *= v || 1.6; r.tags.push('背水！'); } }
+    else if (f.k === 'pierceDef') r.d = D_ * (1 - (v || 40) / 100);
+    else if (f.k === 'foul') { r.a = Ent.stat(tgt, CATS[mv.cat].stat); r.tags.push('イカサマ'); }
+    else if (f.k === 'speedy') r.m *= U.clamp(Ent.stat(src, 'spd') / Math.max(30, Ent.stat(tgt, 'spd')), 0.8, v || 1.6);
+    else if (f.k === 'gyro') r.m *= U.clamp(Ent.stat(tgt, 'spd') / Math.max(30, Ent.stat(src, 'spd')), 0.8, v || 1.6);
+    else if (f.k === 'stored') { var bc = Status.buffCount(src); if (bc) { r.m *= Math.min(v || 2, 1 + 0.3 * bc); r.tags.push('強化×' + bc); } }
+  }
+  return r;
+};
+
+/* 命中後の追加効果。表示用タグの配列を返す */
+HitFx.after = function (src, tgt, mv, power, pts, opt, tpos) {
+  var tags = [], ps = opt.procScale === undefined ? 1 : opt.procScale, now = U.now();
+  for (var i = 0; i < mv.fx.length; i++) {
+    var f = mv.fx[i], D = HitFx.DEF[f.k], v = f.v, ms = (f.t || 3) * 1000;
+    if (D.mod) continue;
+    if (Math.random() * 100 >= (f.ch === undefined ? 100 : f.ch) * ps) continue;
+    if (!Ent.exists(tgt) && f.k !== 'drain' && f.k !== 'recoil' && f.k !== 'selfBuff') continue;
+    var tp = tpos || A.pos(tgt);
+    if (D.dot) { Status.dot(tgt, src, ms, f.k, v || 5); tags.push(D.name); }
+    else if (f.k === 'slow') { Status.addBuff(tgt, 'spd', v || 0.6, ms); Eng.applyEffects(tgt); tags.push('鈍足'); }
+    else if (f.k === 'para') { Status.addBuff(tgt, 'spd', 0.75, ms); Eng.applyEffects(tgt); if (tp) Status.bind(tgt, 300, tp); tags.push('まひ'); }
+    else if (f.k === 'frost') {
+      if (tp) {
+        Status.bind(tgt, ms, tp);
+        if (ms >= 800) safe(function () { Vfx.bind(Vfx.ctx(mv, src), tp, ms); }, null, 'vfx.frost');
+      }
+      tags.push('こおり！');
+    }
+    else if (f.k === 'flinch') { if (tp) Status.bind(tgt, f.t ? ms : 450, tp); tags.push('ひるみ'); }
+    else if (f.k === 'defDown') { Status.addBuff(tgt, 'def', v || 0.8, ms); tags.push('防御↓'); }
+    else if (f.k === 'atkDown') { Status.addBuff(tgt, 'all', v || 0.85, ms); tags.push('攻撃↓'); }
+    else if (f.k === 'drain') { if (Players[src]) { Combat.heal(src, pts * (v || 50) / 100); tags.push('吸収'); } }
+    else if (f.k === 'recoil') {
+      if (Players[src] && Ent.alive(src)) {
+        var real = Combat.toReal(src, pts * (v || 25) / 100), h = A.health(src);
+        if (h !== null) real = Math.min(real, h - 1);
+        if (real >= 1) { A.hpChange(src, -real, src); Msg.toast(src, '反動ダメージ', '#ff9a9a', 'recoil', 600); }
+      }
+    }
+    else if (f.k === 'launch') { var sp0 = A.pos(src); Ent.knock(tgt, sp0 && tp ? V.sub(tp, sp0) : [0, 0, 1], 1, v || 9); tags.push('打ち上げ'); }
+    else if (f.k === 'pull') { var sp1 = A.pos(src); if (sp1 && tp) Ent.knock(tgt, V.sub(sp1, tp), v || 8, 1); tags.push('引き寄せ'); }
+    else if (f.k === 'chain') {
+      if (!opt.chained && tp) {
+        var near = Eng.radius(src, tp, f.r || 6), cnt = 0, F = Vfx.ctx(mv, src), c0 = [tp[0], tp[1] + 0.9, tp[2]];
+        for (var j = 0; j < near.length && cnt < (f.n || 2); j++) {
+          if (near[j].id === tgt) continue;
+          cnt++;
+          Vfx.bar(F, c0, near[j].center, 0.14, 'core', 200, 3);
+          Combat.hit(src, near[j].id, mv, power * (v || 50) / 100, { quiet: true, chained: true, kb: 1, procScale: 0.5 });
+        }
+        if (cnt) tags.push('連鎖×' + cnt);
+      }
+    }
+    else if (f.k === 'selfBuff') {
+      var st = f.s || 'atk';
+      Status.addBuff(src, st, v || 1.2, (f.t || 5) * 1000);
+      if (st === 'spd') Eng.applyEffects(src);
+      tags.push((STAT_LABEL[st] || '全能力') + '↑');
+    }
+    else if (f.k === 'strip') { if (Status.strip(tgt)) tags.push('強化解除'); }
+    else if (f.k === 'steal') { if (Status.strip(tgt)) { Status.addBuff(src, 'all', 1.2, 6000); tags.push('強化奪取'); } }
+  }
+  return tags;
+};
+
+/* 反射バリア: 吸収した分の一部を攻撃者に返す */
+HitFx.reflect = function (tgt, src, absorbed) {
+  var s = St[tgt];
+  if (!s || !s.reflect || s.reflect.until <= U.now() || src === tgt || !Ent.alive(src)) return;
+  if (!Combat.canHit(tgt, src)) return;
+  Combat.applyDamage(src, absorbed * s.reflect.v / 100, tgt, '反射');
+  Msg.toast(tgt, '反射！ ' + U.r0(absorbed * s.reflect.v / 100), '#9ff0ff', 'reflect', 300);
+};
+
+/* 最大HPの pct% を回復(プレイヤーのみ) */
+HitFx.selfHeal = function (id, pct) {
+  if (!Players[id] || !Ent.alive(id)) return;
+  A.hpChange(id, A.maxHealth(id) * pct / 100, id);
+};
+
+/* ヒット&アウェイ: 技の後に後ろへ跳び退く */
+HitFx.retreat = function (id, dir, delay) {
+  Sched.at(delay || 160, function () {
+    if (!Ent.alive(id) || Status.isBound(id)) return;
+    var d = V.hdir(dir || A.facing(id));
+    A.impulse(id, [-d[0] * 11, 3.2, -d[2] * 11]);
+  }, id);
 };
 
 /* ---------------------------------------------------------------------
@@ -522,7 +752,7 @@ Mobs.die = function (m, src, mvName) {
 /* コロシアムCPUの攻撃: 自分のタイプの技(ウェーブが進むほど高ランク)を一定間隔で持ち主へ撃つ。ボスは2連発 */
 Mobs.attack = function (m, p) {
   var t = U.now(), ai = m.ai;
-  if (!ai || t < m.atkAt) return;
+  if (!ai || t < m.atkAt || Status.isBound(m.id)) return;
   var best = null, bd = ai.range;
   for (var i = 0; i < Eng.snap.length; i++) {
     var e = Eng.snap[i];
@@ -704,8 +934,8 @@ Proj.spawn = function (o) {
   var p = {
     owner: o.owner, mv: o.mv, pos: o.pos.slice(), dir: V.norm(o.dir), speed: o.speed || 20,
     life: o.life || 1.5, radius: o.radius || 0.9, power: o.power, aoe: o.aoe || 0,
-    pierce: !!o.pierce, homing: !!o.homing, turn: o.turn || 3, kb: o.kb, fall: !!o.fall,
-    groundY: o.groundY, hit: {}, tgt: null, reacq: 0, mesh: null, vis: null, size: o.size || 0.5
+    pierce: !!o.pierce, homing: !!o.homing, turn: o.turn || 3, kb: o.kb, fall: !!o.fall, boom: !!o.boom, back: false, life0: o.life || 1.5,
+    groundY: o.groundY, procScale: o.procScale, hit: {}, tgt: null, reacq: 0, mesh: null, vis: null, size: o.size || 0.5
   };
   var F = o.F || Vfx.ctx(o.mv, o.owner);
   p.vis = safe(function () { return Vfx.projNew(F, p); }, null, 'vfx.proj');
@@ -725,7 +955,7 @@ Proj._end = function (i, explode) {
 Proj._explode = function (p) {
   var c = p.fall && p.groundY !== undefined ? [p.pos[0], Math.max(p.groundY, p.pos[1] - 0.5), p.pos[2]] : p.pos;
   if (!p.vis) Fx.impact(c, p.aoe, p.mv.type);
-  Combat.aoe(p.owner, p.mv, c, p.aoe, p.power, { kb: p.kb === undefined ? (p.mv.kb || 6) : p.kb, up: 4, quiet: false });
+  Combat.aoe(p.owner, p.mv, c, p.aoe, p.power, { kb: p.kb === undefined ? (p.mv.kb || 6) : p.kb, up: 4, quiet: false, procScale: p.procScale });
 };
 
 Proj.update = function (dt) {
@@ -735,6 +965,16 @@ Proj.update = function (dt) {
     p.life -= dt;
     if (p.life <= 0) { Proj._end(i, p.fall); continue; }
 
+    /* ブーメラン: 往路の半分を過ぎたら持ち主へ戻る(復路でもう一度当たる) */
+    if (p.boom) {
+      var op0 = A.pos(p.owner);
+      if (!p.back && (p.life <= p.life0 * 0.55 || Eng.solid(p.pos[0], p.pos[1], p.pos[2]))) { p.back = true; p.hit = {}; }
+      if (p.back && op0) {
+        var home = [op0[0], op0[1] + 1.2, op0[2]];
+        if (V.dist(home, p.pos) < 1.4) { Proj._end(i, false); continue; }
+        p.dir = V.norm(V.sub(home, p.pos));
+      }
+    }
     /* 追尾 */
     if (p.homing) {
       p.reacq -= dt;
@@ -762,14 +1002,14 @@ Proj.update = function (dt) {
     for (var s = 0; s < n && !done; s++) {
       p.pos = V.add(p.pos, V.mul(p.dir, sd));
       if (p.fall && p.groundY !== undefined && p.pos[1] <= p.groundY + 0.3) { Proj._end(i, true); done = true; break; }
-      if (!p.fall && Eng.solid(p.pos[0], p.pos[1], p.pos[2])) { Proj._end(i, true); done = true; break; }
+      if (!p.fall && !p.boom && Eng.solid(p.pos[0], p.pos[1], p.pos[2])) { Proj._end(i, true); done = true; break; }
       for (var j = 0; j < Eng.snap.length; j++) {
         var t = Eng.snap[j];
         if (t.id === p.owner || !t.ok || p.hit[t.id]) continue;
         if (V.dist(p.pos, t.center) < p.radius + 0.55) {
           if (p.aoe > 0) { Proj._end(i, true); done = true; break; }
           p.hit[t.id] = true;
-          Combat.hit(p.owner, t.id, p.mv, p.power, { dir: p.dir, kb: p.kb, up: 1.5 });
+          Combat.hit(p.owner, t.id, p.mv, p.power, { dir: p.dir, kb: p.kb, up: 1.5, procScale: p.procScale });
           if (!p.pierce) { if (p.vis) p.vis.hitAt = t.center; Proj._end(i, true); done = true; break; }
         }
       }
@@ -896,7 +1136,7 @@ function defineMove(d) {
     }
   }
   if (typeof d.power !== 'number') errs.push('power必須');
-  errs = errs.concat(Vfx.check(d));
+  errs = errs.concat(Vfx.check(d)).concat(HitFx.check(d));
   if (errs.length) { Dbg.err(new Error('defineMove(' + d.id + '): ' + errs.join(', ')), 'defineMove'); return null; }
   Moves.byId[d.id] = d;
   Moves.list.push(d);
@@ -966,6 +1206,7 @@ Eng.cast = function (id, slot) {
   if (pre <= 0) {
     var ok = safe(function () { return Kinds[mv.kind](ctx); }, false, 'cast:' + mv.id);
     if (ok === false) return false;
+    if (mv.back && mv.kind !== 'dashSlash' && mv.kind !== 'combo') HitFx.retreat(id, ctx.dir, 200);
     safe(function () { Vfx.charge(F, ctx, 160); }, null, 'vfx.charge');
   } else {
     ctx.pre = pre;
@@ -980,6 +1221,7 @@ Eng.cast = function (id, slot) {
       if (t - Eng.stamp > 120) Eng.refresh();
       var r = safe(function () { return Kinds[mv.kind](ctx); }, false, 'cast:' + mv.id);
       if (r === false) refund();
+      else if (mv.back && mv.kind !== 'dashSlash' && mv.kind !== 'combo') HitFx.retreat(id, ctx.dir, 200);
     }, id);
   }
 
@@ -991,6 +1233,7 @@ Eng.cast = function (id, slot) {
 
 /* 予備動作の長さ。補助魔法は即時(SSは全て1秒チャージ) */
 Eng.precastMs = function (mv) {
+  if (mv.quick && mv.rank !== 'SS') return 0;
   if (mv.rank !== 'SS' && mv.cat === 'support') return CFG.FX.PRECAST_SUPPORT;
   return CFG.FX.PRECAST[mv.rank] || 0;
 };
@@ -1021,12 +1264,14 @@ Kinds.dashSlash = function (c) {
     if (!Ent.alive(c.src)) return;
     var p = A.pos(c.src);
     if (!p) return;
-    var hits = Eng.cone(c.src, p, d, mv.range, mv.cone === undefined ? 0.0 : mv.cone), n = 0;
+    var hits = Eng.cone(c.src, p, d, mv.range, mv.spin ? -1 : (mv.cone === undefined ? 0.0 : mv.cone)), n = 0;
     Vfx.strike(F, p, d, mv.range, 0, 1, true);
+    if (mv.spin) Vfx.strike(F, p, V.mul(d, -1), mv.range, 1, 2, false);   // 回転斬りは背後にも剣閃
     for (var i = 0; i < hits.length; i++) {
-      if (Combat.hit(c.src, hits[i].id, mv, mv.power, { dir: d, kb: mv.kb || 7, up: 3 }) > 0) n++;
+      if (Combat.hit(c.src, hits[i].id, mv, mv.power, { dir: mv.spin ? undefined : d, kb: mv.kb || 7, up: 3 }) > 0) n++;
     }
     if (n) Vfx.shake(p, 0.35); else Vfx.snd(F, 'dash', p, 0.7, 1.2);
+    if (mv.back) HitFx.retreat(c.src, d, 120);
   }, c.src);
   return true;
 };
@@ -1034,6 +1279,9 @@ Kinds.dashSlash = function (c) {
 /* 2. 連撃: 踏み込みながらN連続斬り */
 Kinds.combo = function (c) {
   var mv = c.mv, n = mv.hits || 3, gap = (mv.gap || 0.22) * 1000, per = mv.power / n;
+  /* fin: 最後の一撃に威力を集中(例 0.5 = 総威力の半分を締めの一撃に) */
+  var perLast = per;
+  if (mv.fin && n > 1) { perLast = mv.power * mv.fin; per = mv.power * (1 - mv.fin) / (n - 1); }
   for (var i = 0; i < n; i++) {
     (function (i) {
       Sched.at(i * gap, function () {
@@ -1041,13 +1289,16 @@ Kinds.combo = function (c) {
         var p = A.pos(c.src);
         if (!p) return;
         var d = Eng.assist(c.src, p, A.facing(c.src), mv.range + 2), last = (i === n - 1);
-        A.impulse(c.src, [d[0] * (mv.lunge || 5), 0.7, d[2] * (mv.lunge || 5)]);
-        var hits = Eng.cone(c.src, p, d, mv.range, 0.15);
-        Vfx.strike(c.F, p, V.rotY(d, (i % 2 ? 0.2 : -0.2)), mv.range, i, n, last);
+        if (!mv.spin) A.impulse(c.src, [d[0] * (mv.lunge || 5), 0.7, d[2] * (mv.lunge || 5)]);
+        var hits = Eng.cone(c.src, p, d, mv.range, mv.spin ? -1 : 0.15);
+        /* spin: 剣閃が自分の周りを一周する / 通常: 左右交互 */
+        var sd = mv.spin ? V.rotY(d, (i / n) * Math.PI * 2) : V.rotY(d, (i % 2 ? 0.2 : -0.2));
+        Vfx.strike(c.F, p, sd, mv.range, i, n, last);
         for (var k = 0; k < hits.length; k++) {
-          Combat.hit(c.src, hits[k].id, mv, per, { dir: d, kb: last ? (mv.kb || 8) * 1.4 : 1.5, up: last ? 4 : 0.5, quiet: !last, procScale: 0.5 });
+          Combat.hit(c.src, hits[k].id, mv, last ? perLast : per, { dir: mv.spin ? undefined : d, kb: last ? (mv.kb || 8) * (mv.fin ? 1.8 : 1.4) : 1.5, up: last ? 4 : 0.5, quiet: !last, procScale: last ? 1 : 0.5 });
         }
         if (!hits.length) Vfx.snd(c.F, 'hit', p, 0.45, 1 + i * 0.1);
+        if (last && mv.back) HitFx.retreat(c.src, d, 120);
       }, c.src);
     })(i);
   }
@@ -1079,24 +1330,25 @@ Kinds.slam = function (c) {
 /* 4. 直線弾 */
 Kinds.bolt = function (c) {
   var mv = c.mv, d = Eng.aimAssist(c.src, c.eye, c.dir, mv.range), sp = mv.speed || 20;
-  Proj.spawn({ owner: c.src, mv: mv, pos: muzzle(c, d), dir: d, speed: sp, life: mv.range / sp, radius: mv.radius || 0.9,
-               power: mv.power, aoe: mv.aoe, kb: mv.kb, size: mv.size || 0.55, F: c.F });
+  Proj.spawn({ owner: c.src, mv: mv, pos: muzzle(c, d), dir: d, speed: sp, life: mv.range / sp * (mv.boom ? 2.2 : 1), radius: mv.radius || 0.9,
+               power: mv.power, aoe: mv.boom ? 0 : mv.aoe, kb: mv.kb, size: mv.size || 0.55, F: c.F, boom: !!mv.boom, pierce: !!mv.boom });
   Vfx.snd(c.F, 'cast', c.pos, 0.9, 1);
   return true;
 };
 
 /* 5. 連射弾 */
 Kinds.barrage = function (c) {
-  var mv = c.mv, n = mv.shots || 5, gap = (mv.gap || 0.14) * 1000, sp = mv.speed || 22, per = mv.power / n;
+  var mv = c.mv, n = mv.shots || 5, gap = mv.fan ? 0 : (mv.gap || 0.14) * 1000, sp = mv.speed || 22, per = mv.power / n;
   for (var i = 0; i < n; i++) {
     (function (i) {
       Sched.at(i * gap, function () {
         if (!Ent.alive(c.src) || Status.isBound(c.src)) return;
         var eye = A.eye(c.src) || c.eye, d = A.facing(c.src);
         d = Eng.aimAssist(c.src, eye, d, mv.range, 0.95);
-        d = V.norm(V.add(d, [U.rand(-1, 1) * (mv.spread || 0.05), U.rand(-1, 1) * (mv.spread || 0.05) * 0.6, U.rand(-1, 1) * (mv.spread || 0.05)]));
+        if (mv.fan) d = V.rotY(d, (i - (n - 1) / 2) * mv.fan);     // 扇状に一斉発射
+        else d = V.norm(V.add(d, [U.rand(-1, 1) * (mv.spread || 0.05), U.rand(-1, 1) * (mv.spread || 0.05) * 0.6, U.rand(-1, 1) * (mv.spread || 0.05)]));
         Proj.spawn({ owner: c.src, mv: mv, pos: V.add(V.add(eye, V.mul(d, 1.8)), Vfx.muzzleOff(d, i)), dir: d, speed: sp, life: mv.range / sp,
-                     radius: mv.radius || 0.8, power: per, aoe: mv.aoe, kb: mv.kb === undefined ? 2 : mv.kb, size: 0.4, F: c.F });
+                     radius: mv.radius || 0.8, power: per, aoe: mv.aoe, kb: mv.kb === undefined ? 2 : mv.kb, size: 0.4, F: c.F, procScale: Math.min(1, 2 / n) });
         Vfx.snd(c.F, 'cast', eye, 0.55, 1 + Math.min(i, 4) * 0.08);   // 連射はテンポよくピッチを上げる
       }, c.src);
     })(i);
@@ -1148,7 +1400,7 @@ Kinds.skyfall = function (c) {
         var gy = Eng.groundY(cx, ctr[1] + h, cz, h + 20);
         Proj.spawn({ owner: c.src, mv: mv, pos: [cx, gy + h, cz], dir: [0, -1, 0], speed: 24, life: 2.5,
                      radius: 0.8, power: per, aoe: rain > 1 ? Math.max(2.2, rad * 0.55) : rad,
-                     kb: mv.kb === undefined ? 7 : mv.kb, fall: true, groundY: gy, size: rain > 1 ? 0.7 : 1.1, F: c.F });
+                     kb: mv.kb === undefined ? 7 : mv.kb, fall: true, groundY: gy, size: rain > 1 ? 0.7 : 1.1, F: c.F, procScale: rain > 1 ? Math.min(1, 2 / rain) : 1 });
       }, c.src);
     })(i);
   }
@@ -1166,7 +1418,7 @@ Kinds.homing = function (c) {
         d = V.rotY(d, (i - (n - 1) / 2) * 0.4);
         d = V.norm([d[0], d[1] + 0.25, d[2]]);
         Proj.spawn({ owner: c.src, mv: mv, pos: V.add(eye, V.mul(d, 1.6)), dir: d, speed: sp, life: mv.range / sp + 0.6,
-                     radius: 0.9, power: per, homing: true, turn: mv.turn || 3.5, aoe: mv.aoe, kb: mv.kb, size: 0.55, F: c.F });
+                     radius: 0.9, power: per, homing: true, turn: mv.turn || 3.5, aoe: mv.aoe, kb: mv.kb, size: 0.55, F: c.F, procScale: Math.min(1, 1.5 / n) });
         Vfx.snd(c.F, 'cast', eye, 0.6, 1.1 + i * 0.06);
       }, c.src);
     })(i);
@@ -1226,6 +1478,8 @@ Kinds.healZone = function (c) {
 Kinds.barrier = function (c) {
   var mv = c.mv, mag = Ent.stat(c.src, 'mag'), dur = (mv.dur || 6) * 1000;
   Status.addBarrier(c.src, mv.power * 0.8 * Calc.magF(mag), dur);
+  if (mv.reflect) Status.get(c.src).reflect = { until: U.now() + dur, v: mv.reflect };
+  if (mv.heal) HitFx.selfHeal(c.src, mv.heal);
   Vfx.shield(c.F, c.src, c.pos, dur);
   return true;
 };
@@ -1233,6 +1487,7 @@ Kinds.barrier = function (c) {
 /* 14. ワープ: 視線方向へ瞬間移動(任意で到着時に斬撃) */
 Kinds.warp = function (c) {
   var mv = c.mv, d = V.hdir(c.dir), best = 0, y = c.pos[1];
+  if (mv.rear) d = V.mul(d, -1);          // 後退ワープ: 視線と逆へ跳ぶ
   for (var k = 1; k <= mv.range; k++) {
     var x = c.pos[0] + d[0] * k, z = c.pos[2] + d[2] * k;
     if (Eng.solid(x, y + 0.2, z) || Eng.solid(x, y + 1.2, z)) break;
@@ -1267,6 +1522,7 @@ Kinds.buff = function (c) {
     msgs.push((STAT_LABEL[k] || '全能力') + '×' + U.r1(m));
   }
   Vfx.aura(c.F, { owner: c.src, pos: c.pos });
+  if (mv.heal) { HitFx.selfHeal(c.src, mv.heal); msgs.push('HP+' + mv.heal + '%'); }
   A.fly(c.src, msgs.join(' ') + ' (' + (ms / 1000) + '秒)', TYPE_BY_ID[mv.type].color, 1100);
   Eng.applyEffects(c.src);
   return true;
@@ -1311,15 +1567,18 @@ Eng.statusUpdate = function () {
   for (var id in St) {
     var s = St[id];
     if (!Ent.exists(id)) { delete St[id]; continue; }
-    if (s.burn) {
-      if (t >= s.burn.until) s.burn = null;
-      else if (t >= s.burn.next) {
-        s.burn.next += 1000;
-        Combat.dot(id, 5, s.burn.src);
+    for (var dk in s.dots) {
+      var dd = s.dots[dk];
+      if (!dd) continue;
+      if (t >= dd.until) { s.dots[dk] = null; if (dk === 'burn') s.burn = null; continue; }
+      if (t >= dd.next) {
+        dd.next += 1000;
+        Combat.dot(id, dd.pts, dd.src, HitFx.DEF[dk] ? HitFx.DEF[dk].name : 'やけど');
         var bp = A.pos(id);
-        if (bp) Fx.spark([bp[0], bp[1] + 1, bp[2]], 'fire', 2);
+        if (bp) Fx.spark([bp[0], bp[1] + 1, bp[2]], HitFx.DEF[dk] ? HitFx.DEF[dk].fxType : 'fire', 2);
       }
     }
+    if (s.reflect && s.reflect.until <= t) s.reflect = null;
     if (s.barrier && s.barrier.until <= t) s.barrier = null;
     if (s.bindUntil > t && s.bindPos) {
       var p = A.pos(id);

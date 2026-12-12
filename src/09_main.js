@@ -31,7 +31,7 @@ Game.newPlayer = function (id) {
   var P = {
     id: id, type: 'normal', stats: StatUtil.copy(STAT_PRESETS.balance),
     moves: Moves.initialOwned(), lv: {}, slots: [null, null, null, null, null], cd: {}, shown: [],
-    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0, mvType: null },
+    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0, mvType: null, mvCat: 'all', mvRank: 'all', mvFx: 0, mvSort: 0, mvQuery: '' },
     coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0, bestWave: 0,
     mode: 'lobby', queued: false, queuedAt: 0, match: null, col: null, venueCool: 0, streak: 0, lockUntil: 0, leaveAt: 0,
     dirty: false, savedAt: 0, fresh: true,
@@ -54,7 +54,7 @@ Game.inLobby = function (id) {
 
 Game.resetStatus = function (id) {
   var s = St[id];
-  if (s) { s.burn = null; s.bindUntil = 0; s.bindPos = null; s.barrier = null; s.buffs = []; s.invuln = 0; }
+  if (s) { s.burn = null; s.dots = {}; s.reflect = null; s.bindUntil = 0; s.bindPos = null; s.barrier = null; s.buffs = []; s.invuln = 0; }
 };
 
 Game.toLobby = function (id) {
