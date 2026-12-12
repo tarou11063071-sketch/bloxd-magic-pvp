@@ -8,6 +8,9 @@
  *  5. 耐障害       api が全部例外を投げても/存在しなくても落ちない
  *  6. 2モード      メッシュ: entity(createEntity有り) と block(無し) の両方
  *  7. ショップ(B)  Shop API 経由の配分・編成・タイプ変更・ロビー限定ゲート
+ *  8. 新機能       入室時のインベントリ全削除 / ガチャ3種(排出カテゴリ・ランク確率・10連保証・重複) /
+ *                   技レベル(威力・CT・効果時間) / データ保存(再入室で復元・改ざん耐性) /
+ *                   ランクマッチ(1vs1・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルでコイン) / CPU戦(報酬・CPU攻撃)
  * ===================================================================== */
 'use strict';
 var vm = require('vm');
@@ -80,6 +83,10 @@ function makeWorld(opts) {
       W.items[id + ':' + slot] = { name: name, amt: amt, attrs: attrs };
     },
     getSelectedInventorySlotI: function (id) { return W.players[id].sel; },
+    getItemSlot: function (id, slot) { var it = W.items[id + ':' + slot]; return it ? { name: it.name, amount: it.amt, attributes: it.attrs } : null; },
+    clearInventory: function (id) { Object.keys(W.items).forEach(function (k) { if (k.indexOf(id + ':') === 0) delete W.items[k]; }); },
+    setClientOptions: function (id, o) { W.clientOpts = W.clientOpts || {}; W.clientOpts[id] = o; },
+    getPlayerDbId: function (id) { return 'db_' + id; },
     attemptSpawnMob: function (type, x, y, z) {
       var id = 'm' + (W.nextEnt++);
       W.ents[id] = { pos: [x, y, z], hp: 20, mob: true };
@@ -114,6 +121,8 @@ function makeWorld(opts) {
   };
   return W;
 }
+
+function CFG_ARENA_X() { return 64; }
 
 function seededMath(seed) {
   var s = seed;
@@ -164,7 +173,7 @@ function run(code) {
       });
       check(c.__eval('Chart.STAB') === 1.5, 'タイプ一致は1.5倍');
       check(c.__eval('CFG.STAT_TOTAL') === 500, '合計500pt');
-      var cnt = c.__eval('(function(){var o={};Moves.list.forEach(function(m){var k=m.type;o[k]=o[k]||{};o[k][m.cat]=(o[k][m.cat]||0)+(m.rank!=="SS"?1:0);});return JSON.stringify(o);})()');
+      var cnt = c.__eval('(function(){var o={};Moves.list.forEach(function(m){var k=m.type;o[k]=o[k]||{};o[k][m.cat]=(o[k][m.cat]||0)+((m.rank!=="SS"&&m.rank!=="S")?1:0);});return JSON.stringify(o);})()');
       var per = JSON.parse(cnt), total = 0;
       Object.keys(per).forEach(function (t) {
         var p = per[t];
@@ -174,6 +183,23 @@ function run(code) {
       check(total === 50, '初期50技 (実際 ' + total + ')');
       var ss = c.__eval('Moves.list.filter(function(m){return m.rank==="SS";}).length');
       check(ss >= 1 && ss <= 2, 'SS技が1〜2個 (実際 ' + ss + ')');
+      /* ガチャ: 3種すべて・全ランクに排出候補がある */
+      ['move', 'magic', 'mix'].forEach(function (kd) {
+        ['C', 'B', 'A', 'S', 'SS'].forEach(function (rk) {
+          var n = c.__eval('Gacha.pool("' + kd + '","' + rk + '").length');
+          check(n > 0, 'ガチャ' + kd + ' の ' + rk + ' に排出候補が無い');
+        });
+        ['S', 'SS'].forEach(function (rk) {
+          var cats = JSON.parse(c.__eval('JSON.stringify(Gacha.pool("' + kd + '","' + rk + '").map(function(m){return m.cat;}))'));
+          var allowed = { move: ['phys', 'spec'], magic: ['atkMagic', 'support'], mix: ['phys', 'spec', 'atkMagic', 'support'] }[kd];
+          check(cats.every(function (x) { return allowed.indexOf(x) >= 0; }), 'ガチャ' + kd + ' に対象外カテゴリが混ざる(' + rk + ')');
+        });
+      });
+      var rsum = c.__eval('RANK_ORDER.reduce(function(a,r){return a+CFG.ECON.RATE[r];},0)');
+      check(Math.abs(rsum - 100) < 0.001, '排出確率の合計が100%でない: ' + rsum);
+      check(c.__eval('Rank.name(0)') === '木Ⅰ' && c.__eval('Rank.name(300)') === '石Ⅰ' && c.__eval('Rank.name(500)') === '石Ⅲ' && c.__eval('Rank.name(600)') === '鉄Ⅰ' &&
+            c.__eval('Rank.name(1200)') === 'ダイヤⅠ' && c.__eval('Rank.name(1500)') === 'ムーンオーブⅠ' && c.__eval('Rank.name(99999)') === 'ムーンオーブⅢ', 'ランク名の対応が仕様と違う');
+      check(c.__eval('RANK_TIERS.map(function(t){return t.name;}).join(",")') === '木,石,鉄,金,ダイヤ,ムーンオーブ', 'ランク階層');
       check(c.__eval('Moves.byId.i_zero.name') === 'ぜったいれいど' && c.__eval('Moves.byId.i_zero.kind') === 'ohko', 'ぜったいれいど');
       var rk = c.__eval('JSON.stringify(RANKS)'); var R = JSON.parse(rk);
       check(R.C.ct[0] === 3 && R.C.ct[1] === 5 && R.B.ct[0] === 6 && R.B.ct[1] === 10 && R.A.ct[0] === 11 && R.A.ct[1] === 18 &&
@@ -196,12 +222,32 @@ function run(code) {
     c.onPlayerJoin('p2', false);
     c.__tick(260);
     check(c.__eval('Game.built') === true, tag + 'ロビー/アリーナ生成が完了しない');
-    check(c.__eval('Mobs.list.length') === 13, tag + 'ダミー10+CPU3 (実際 ' + c.__eval('Mobs.list.length') + ')');
-    check(c.__eval('Mobs.list.filter(function(m){return !m.dead;}).length') === 13, tag + 'モブが全て生存していない');
+    check(c.__eval('Mobs.list.length') === 10, tag + '練習用ダミー10体 (実際 ' + c.__eval('Mobs.list.length') + ')');
+    check(c.__eval('Mobs.list.filter(function(m){return !m.dead;}).length') === 10, tag + 'モブが全て生存していない');
     check(c.__eval('Mesh.mode') === mode.name, tag + 'メッシュモード ' + c.__eval('Mesh.mode'));
     check(W.items['p1:8'] && W.items['p1:8'].name === 'Stick', tag + '無効アイテム(Compass)のフォールバック(Stick)が働いていない: ' + JSON.stringify(W.items['p1:8']));
 
+    /* --- 入室時: インベントリ全削除 + サバイバル/アドベンチャー化 + 初期状態 --- */
+    check((W.calls.clearInventory || 0) >= 2, tag + '入室時に clearInventory が呼ばれない');
+    check(W.clientOpts && W.clientOpts.p1 && W.clientOpts.p1.canChange === false, tag + 'アドベンチャー(ブロック変更不可)にならない');
+    var strayItems = Object.keys(W.items).filter(function (k) {
+      if (k.indexOf('p1:') !== 0) return false;
+      var sl = parseInt(k.split(':')[1], 10);
+      return sl > 9 && sl !== 30;
+    });
+    check(strayItems.length === 0, tag + 'ホットバー/セーブ枠以外にアイテムが残る: ' + strayItems.join(','));
+    check(c.__eval('Players.p1.coins') === 1500 && c.__eval('Players.p1.mode') === 'lobby', tag + '初期コイン/モード');
+    check(c.__eval('Players.p1.moves.length') < 30 && c.__eval('Players.p1.moves.length') >= 13, tag + 'スターター所持技の数 ' + c.__eval('Players.p1.moves.length'));
+    check(c.__eval('Players.p1.slots.filter(function(x){return !!x;}).length') === 5 && c.__eval('Players.p1.slots.every(function(s){return Players.p1.moves.indexOf(s)>=0;})'), tag + '初期編成が所持技から5枠でない');
+    check(W.items['p1:30'] && String(W.items['p1:30'].attrs.customDescription).indexOf('SAVE1:') === 0, tag + 'セーブアイテムが書かれていない');
+    /* ロビーでは攻撃技が使えない */
+    c.__eval('Players.p1.cd={}; Players.p1.ui.mode="battle";');
+    W.players.p1.sel = 0; c.onPlayerClick('p1', true);
+    check(c.__eval('Object.keys(Players.p1.cd).length') === 0, tag + 'ロビーで攻撃技が発動した');
+
     /* --- 2. 全技の発動 --- */
+    c.__eval('Players.p1.moves = Moves.ids(); Players.p1.mode = "brawl"; Players.p2.mode = "brawl";');
+    W.T += 500;
     var ids = c.__eval('Moves.ids()');
     var P1 = c.__eval('Players.p1');
     var dummyPos = c.__eval('JSON.stringify(Mobs.list.map(function(m){return m.home;}))');
@@ -268,7 +314,9 @@ function run(code) {
     check(sum <= 500, tag + 'ステータス合計が500超過: ' + sum);
     c.__eval('Players.p1.stats.hp=10;Players.p1.stats.atk=0;');
     var cmd = ['!help', '!menu', '!status', '!stat atk 200', '!stat hp 9999', '!preset tank', '!preset balance', '!type fire', '!moves', '!moves fire',
-               '!moves 物理', '!equip 2 f_sky', '!equip 9 zzz', '!lobby', '!arena', '!cd', '!dummies', '!mesh', '!debug', '!clear', '!unknown'];
+               '!moves 物理', '!equip 2 f_sky', '!equip 9 zzz', '!lobby', '!arena', '!cd', '!dummies', '!mesh', '!debug', '!clear', '!unknown',
+               '!battle', '!coin', '!rank', '!gacha', '!gacha move', '!gacha magic 10', '!gacha mix', '!up 1', '!up 9', '!save', '!give 500', '!load zzz', '!cpu', '!cpu boss ほのお', '!cpu x',
+               '!brawl', '!ranked', '!cancel', '!lobby'];
     cmd.forEach(function (m) { W.T += 300; c.onPlayerChat('p1', m, 'global'); });
     sum = c.__eval('StatUtil.sum(Players.p1.stats)');
     check(sum <= 500 && sum >= 0, tag + 'チャットコマンド後のステータス合計 ' + sum);
@@ -305,6 +353,7 @@ function run(code) {
       tag + '弾/使い魔/陣/スケジューラが残留 P' + c.__eval('Proj.list.length') + ' F' + c.__eval('Fam.list.length') + ' Z' + c.__eval('Zone.list.length') + ' S' + c.__eval('Sched.q.length'));
 
     /* --- 5. 一撃必殺/バリア/拘束の挙動 --- */
+    c.__eval('Players.p1.mode="cpu"; Players.p2.mode="cpu"; Players.p1.moves = Moves.ids();');
     c.__eval('Players.p1.type="ice"; Loadout.equip(Players.p1,0,"i_zero"); Players.p1.cd={}; Players.p1.ui.mode="battle";');
     W.players.p1.pos = [homes[0][0] - 6, homes[0][1], homes[0][2]];
     W.players.p1.dir = [1, 0, 0]; W.players.p1.sel = 0; W.players.p1.hp = 100;
@@ -329,10 +378,12 @@ function run(code) {
 
     /* --- 7. Bキー(ショップ)メニュー --- */
     var sh = W.shop.p1 || {};
-    ['Stats/stat_hp', 'Stats/stat_atk', 'Stats/stat_spd', 'Stats/stat_preset', 'Moves/slot_0', 'Moves/slot_4', 'Moves/slot_default', 'Type/type_sel', 'Info/info_status', 'Info/info_warp']
+    ['Stats/stat_hp', 'Stats/stat_atk', 'Stats/stat_spd', 'Stats/stat_preset', 'Moves/slot_0', 'Moves/slot_4', 'Moves/slot_default', 'Type/type_sel', 'Info/info_status', 'Info/info_save',
+     'Battle/b_ranked', 'Battle/b_brawl', 'Battle/b_cpu', 'Battle/b_dummy', 'Battle/b_lobby', 'Gacha/g_move', 'Gacha/g_magic', 'Gacha/g_mix',
+     'Upgrade/u_slot_0', 'Upgrade/u_slot_4', 'Upgrade/u_any']
       .forEach(function (k) { check(!!sh[k], tag + 'ショップ項目が無い: ' + k); });
-    check(W.shopCats && W.shopCats.Stats && W.shopCats.Moves && W.shopCats.Type, tag + 'ショップカテゴリ未設定');
-    check(sh['Moves/slot_0'] && sh['Moves/slot_0'].userInput.type === 'dropdown' && sh['Moves/slot_0'].userInput.dropdownOptions.length === 52, tag + '編成ドロップダウンが全52技でない');
+    check(W.shopCats && W.shopCats.Stats && W.shopCats.Moves && W.shopCats.Type && W.shopCats.Battle && W.shopCats.Gacha && W.shopCats.Upgrade, tag + 'ショップカテゴリ未設定');
+    check(sh['Moves/slot_0'] && sh['Moves/slot_0'].userInput.type === 'dropdown' && sh['Moves/slot_0'].userInput.dropdownOptions.length === c.__eval('Players.p1.moves.length'), tag + '編成ドロップダウンが所持技数と一致しない');
     check(sh['Stats/stat_hp'].userInput.type === 'dropdown' && sh['Stats/stat_hp'].userInput.dropdownOptions.indexOf('+10') >= 0 && sh['Stats/stat_hp'].canBuy === true, tag + 'ステータス入力欄の定義');
     var totalChars = Object.keys(sh).reduce(function (a, k) { return a + JSON.stringify(sh[k]).length; }, 0);
     var maxItem = Object.keys(sh).reduce(function (a, k) { return Math.max(a, JSON.stringify(sh[k]).length); }, 0);
@@ -391,6 +442,259 @@ function run(code) {
     var rr = c.onRespawnRequest('p1');
     check(Array.isArray(rr) && rr.length === 3 && Math.abs(rr[0]) < 2, tag + '復活地点が不正: ' + JSON.stringify(rr));
 
+
+    /* --- 8. 新機能 --- */
+    function ev(expr) { return JSON.parse(c.__eval('JSON.stringify(' + expr + ')')); }
+    c.__eval('Mobs.list.filter(function(m){return m.once;}).forEach(Mobs.drop);');
+    c.onPlayerChat('p1', '!lobby', 'g');
+    c.__tick(10);
+
+    /* 8-1. ガチャ3種 */
+    c.__eval('Players.p1.coins = 1000000; Players.p1.moves = []; Players.p1.lv = {};');
+    var allowedCats = { move: ['phys', 'spec'], magic: ['atkMagic', 'support'], mix: ['phys', 'spec', 'atkMagic', 'support'] };
+    var rankTally = { C: 0, B: 0, A: 0, S: 0, SS: 0 }, catSeen = {}, badCat = 0, priceOk = true, totalPulls = 0;
+    ['move', 'magic', 'mix'].forEach(function (kd) {
+      var cost = c.__eval('CFG.ECON.GACHA.' + kd + '.cost');
+      for (var n = 0; n < 700; n++) {
+        var before = c.__eval('Players.p1.coins');
+        var r = ev('(function(){var r=Gacha.pull(Players.p1,"' + kd + '",1);return {ok:r.ok,cat:r.results[0].mv.cat,rank:r.results[0].mv.rank,refund:r.results[0].refund};})()');
+        var after = c.__eval('Players.p1.coins');
+        if (after !== before - cost + r.refund) priceOk = false;
+        if (allowedCats[kd].indexOf(r.cat) < 0) badCat++;
+        rankTally[r.rank]++; catSeen[kd + ':' + r.cat] = 1; totalPulls++;
+      }
+    });
+    check(badCat === 0, tag + 'ガチャが対象外カテゴリの技を出した: ' + badCat);
+    check(priceOk, tag + 'ガチャのコイン消費/還元が合わない');
+    check(rankTally.C > rankTally.B && rankTally.B > rankTally.A && rankTally.A > rankTally.S, tag + '排出率の傾向がおかしい ' + JSON.stringify(rankTally));
+    check(rankTally.S > 0 && rankTally.SS >= 0 && rankTally.C / totalPulls > 0.40 && rankTally.C / totalPulls < 0.64, tag + 'Cの排出割合が設定(52%)から外れる: ' + (rankTally.C / totalPulls).toFixed(3));
+    check(Object.keys(catSeen).length === 8, tag + '全カテゴリが排出されていない: ' + Object.keys(catSeen).join(','));
+    /* 10連(B以上保証・価格) */
+    var guaranteeOk = true, tenPriceOk = true;
+    for (var tn = 0; tn < 60; tn++) {
+      var b10 = c.__eval('Players.p1.coins');
+      var r10 = ev('(function(){var r=Gacha.pull(Players.p1,"mix",10);return {n:r.results.length,ranks:r.results.map(function(x){return x.mv.rank;}),refund:r.results.reduce(function(a,x){return a+x.refund;},0)};})()');
+      if (r10.n !== 10 || r10.ranks.every(function (x) { return x === 'C'; })) guaranteeOk = false;
+      if (c.__eval('Players.p1.coins') !== b10 - 2250 + r10.refund) tenPriceOk = false;
+    }
+    check(guaranteeOk, tag + '10連でB以上が保証されない / 10個でない');
+    check(tenPriceOk, tag + '10連の価格が合わない');
+    /* コイン不足/重複 */
+    c.__eval('Players.p1.coins = 299;');
+    check(c.__eval('Gacha.pull(Players.p1,"move",1).ok') === false && c.__eval('Players.p1.coins') === 299, tag + 'コイン不足でガチャが引けてしまう');
+    c.__eval('Players.p1.moves = ["n_dash"]; Players.p1.lv = {n_dash:1}; Players.p1.coins = 100000;');
+    c.__eval('Gacha._poolOrig = Gacha.pool; Gacha.pool = function(){return [Moves.byId.n_dash];};');
+    for (var du = 0; du < 4; du++) c.__eval('Gacha.pull(Players.p1,"move",1)');
+    check(c.__eval('Players.p1.lv.n_dash') === 5 && c.__eval('Players.p1.moves.length') === 1, tag + '重複で技Lvが上がらない/重複登録: Lv' + c.__eval('Players.p1.lv.n_dash'));
+    var bd = c.__eval('Players.p1.coins');
+    c.__eval('Gacha.pull(Players.p1,"move",1)');
+    check(c.__eval('Players.p1.lv.n_dash') === 5 && c.__eval('Players.p1.coins') === bd - 300 + 150, tag + 'Lv5重複のコイン還元');
+    c.__eval('Gacha.pool = Gacha._poolOrig;');
+    /* ショップ経由 */
+    c.__eval('Players.p1.coins = 5000; Players.p1.moves = Moves.initialOwned(); Players.p1.lv = {};');
+    c.onPlayerBoughtShopItem('p1', 'Gacha', 'g_magic', {}, '10連 (2700)');
+    check(c.__eval('Players.p1.coins') <= 5000 - 2700 + 4 * 150 && c.__eval('Players.p1.pulls') >= 10, tag + 'ショップからの10連が動かない');
+    c.onPlayerBoughtShopItem('p1', 'Gacha', 'g_mix', {}, '???');
+    c.__tick(30);
+    check(W.shop.p1['Gacha/g_mix'].customTitle.indexOf('250') >= 0 && W.shop.p1['Gacha/g_mix'].userInput.dropdownOptions.length === 2, tag + 'ガチャ項目の表示');
+
+    /* 8-2. 技レベルアップ */
+    c.__eval('Players.p1.moves = Moves.ids(); Players.p1.lv = {}; Players.p1.coins = 100000; Players.p1.type = "normal";');
+    var m1 = ev('Moves.byId.n_combo'), m5 = ev('Moves.at(Moves.byId.n_combo, 5)');
+    check(Math.abs(m5.power / m1.power - 1.32) < 0.02, tag + 'Lv5の威力+32%: ' + (m5.power / m1.power).toFixed(3));
+    check(Math.abs(m5.ct / m1.ct - 0.8) < 0.02, tag + 'Lv5のCT-20%: ' + (m5.ct / m1.ct).toFixed(3));
+    var w1 = ev('Moves.byId.w_heal'), w5 = ev('Moves.at(Moves.byId.w_heal, 5)');
+    check(Math.abs(w5.dur / w1.dur - 1.4) < 0.03, tag + 'Lv5の魔法効果時間+40%: ' + (w5.dur / w1.dur).toFixed(3));
+    check(c.__eval('Moves.at(Moves.byId.i_zero, 5).power') === 9999 && c.__eval('Moves.at(Moves.byId.n_combo, 1) === Moves.byId.n_combo'), tag + '一撃必殺は威力据え置き/Lv1は原本');
+    check(c.__eval('Moves.byId.n_combo.power') === m1.power, tag + 'Lv反映で原本が書き換わった');
+    var ct1 = c.__eval('Eng.ctMs(Players.p1, Moves.at(Moves.byId.n_combo,1))'), ct5 = c.__eval('Eng.ctMs(Players.p1, Moves.at(Moves.byId.n_combo,5))');
+    check(ct5 < ct1 * 0.85, tag + 'Lv5でCTが短くならない ' + ct1 + ' → ' + ct5);
+    var costs = [];
+    for (var lu = 1; lu < 5; lu++) {
+      var b = c.__eval('Players.p1.coins');
+      var ur = ev('Lv.up(Players.p1,"n_combo")');       // Bランク: 200 × 現在Lv
+      costs.push(b - c.__eval('Players.p1.coins'));
+      check(ur.ok, tag + '強化に失敗: ' + ur.msg);
+    }
+    check(costs.join(',') === '200,400,600,800', tag + '強化費用 ' + costs.join(','));
+    check(c.__eval('Players.p1.lv.n_combo') === 5 && ev('Lv.up(Players.p1,"n_combo")').ok === false, tag + 'Lv5より上がる/最大の強化が拒否されない');
+    c.__eval('Players.p1.coins = 10;');
+    check(ev('Lv.up(Players.p1,"f_dash")').ok === false && c.__eval('Players.p1.lv.f_dash || 1') === 1, tag + 'コイン不足で強化できてしまう');
+    c.__eval('Players.p1.coins = 50000; Players.p1.moves = ["n_dash"];');
+    check(ev('Lv.up(Players.p1,"f_dash")').ok === false, tag + '未所持の技を強化できる');
+    c.__eval('Players.p1.moves = Moves.ids();');
+    /* 実ダメージ: Lv5 は Lv1 の約1.32倍 */
+    c.__eval('Players.p1.mode = "cpu"; Players.p1.type = "normal"; Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
+    var dm = function (lv) {
+      return c.__eval('(function(){var m=Mobs.list.filter(function(m){return m.type==="normal"&&m.kind==="dummy"&&!m.dead;})[0];m.hp=m.max;Eng.refresh();' +
+        'Combat.hit("p1",m.id,Moves.at(Moves.byId.n_combo,' + lv + '),Moves.at(Moves.byId.n_combo,' + lv + ').power,{kb:0,quiet:true});var d=m.max-m.hp;m.hp=m.max;return d;})()');
+    };
+    var dl1 = dm(1), dl5 = dm(5);
+    check(dl5 / dl1 > 1.2 && dl5 / dl1 < 1.45, tag + 'Lv5の実ダメージ比 ' + (dl5 / dl1).toFixed(2));
+    /* ショップ強化 */
+    c.__eval('Players.p1.lv = {}; Players.p1.coins = 5000; Players.p1.slots[0] = "n_dash";');
+    c.onPlayerBoughtShopItem('p1', 'Upgrade', 'u_slot_0', {}, undefined);
+    check(c.__eval('Players.p1.lv.n_dash') === 2 && c.__eval('Players.p1.coins') === 4900, tag + 'ショップの枠強化: Lv' + c.__eval('Players.p1.lv.n_dash'));
+    c.onPlayerBoughtShopItem('p1', 'Upgrade', 'u_any', {}, c.__eval('UI.lvLabel(Players.p1,"f_sky")'));
+    check(c.__eval('Players.p1.lv.f_sky') === 2, tag + 'ショップの任意強化');
+    c.__eval('Players.p1.cd = {}; Players.p1.ui.mode = "battle"; Players.p1.type = "normal"; Loadout.equip(Players.p1,0,"n_dash");');
+    c.__eval('UI.render(Players.p1);');
+    check(String(W.items['p1:0'].name || '').length > 0 && String(W.items['p1:0'].attrs.customDisplayName).indexOf('Lv2') >= 0, tag + 'ホットバーに技Lvが出ない: ' + W.items['p1:0'].attrs.customDisplayName);
+
+    /* 8-3. データ保存 */
+    c.__eval('Players.p1.coins = 777; Players.p1.type = "fire"; Players.p1.pts = 250; Players.p1.wins = 3; Players.p1.losses = 2; Players.p1.kills = 4; Players.p1.cpuWins = 5;' +
+             'Players.p1.stats = StatUtil.copy(STAT_PRESETS.tank); Players.p1.moves = ["n_dash","f_dash","f_sky","i_zero","e_rail"]; Players.p1.lv = {f_sky:4,i_zero:2};' +
+             'Players.p1.slots = ["f_sky","i_zero",null,"f_dash","e_rail"];');
+    var snap = ev('{coins:Players.p1.coins,type:Players.p1.type,pts:Players.p1.pts,stats:Players.p1.stats,moves:Players.p1.moves,lv:Players.p1.lv,slots:Players.p1.slots,wins:Players.p1.wins,kills:Players.p1.kills,cpu:Players.p1.cpuWins}');
+    c.onPlayerChat('p1', '!save', 'g');
+    check(W.msgs.slice(-3).some(function (m) { return String(m).indexOf('{"v":1') >= 0; }), tag + '!save でコードが出ない');
+    c.onPlayerLeave('p1');
+    delete W.players.p1;
+    c.__tick(5);
+    check(c.__eval('Players.p1') === undefined, tag + '離脱で状態が残る');
+    check(String(W.items['p1:30'] && W.items['p1:30'].attrs.customDescription).indexOf('SAVE1:') === 0, tag + '離脱時にセーブアイテムが無い');
+    /* 再入室(別セッション相当): 保存アイテムから復元。余計なアイテムを混ぜて全削除も確認 */
+    c.__eval('Store.mem = {}; Store.last = {};');
+    W.items['p1:15'] = { name: 'Diamond Sword', amt: 1, attrs: {} };
+    W.items['p1:20'] = { name: 'Stone', amt: 64, attrs: {} };
+    W.addPlayer('p1', [0.5, 151, 0.5], [1, 0, 0]);
+    c.onPlayerJoin('p1', false);
+    c.__tick(30);
+    var after = ev('{coins:Players.p1.coins,type:Players.p1.type,pts:Players.p1.pts,stats:Players.p1.stats,moves:Players.p1.moves,lv:Players.p1.lv,slots:Players.p1.slots,wins:Players.p1.wins,kills:Players.p1.kills,cpu:Players.p1.cpuWins}');
+    check(JSON.stringify(after) === JSON.stringify(snap), tag + '再入室でデータが復元されない\n   保存: ' + JSON.stringify(snap) + '\n   復元: ' + JSON.stringify(after));
+    check(!W.items['p1:15'] && !W.items['p1:20'], tag + '入室時に持ち物(Diamond Sword/Stone)が削除されない');
+    check(c.__eval('Players.p1.fresh') === false, tag + '復元時に fresh=false でない');
+    /* メモリ経由の復元(アイテムAPI無し相当) */
+    c.onPlayerLeave('p1'); delete W.players.p1; Object.keys(W.items).forEach(function (k) { if (k.indexOf('p1:') === 0) delete W.items[k]; });
+    W.addPlayer('p1', [0.5, 151, 0.5], [1, 0, 0]);
+    c.onPlayerJoin('p1', false);
+    check(c.__eval('Players.p1.coins') === 777 && c.__eval('Players.p1.lv.f_sky') === 4, tag + 'メモリ保存からの復元');
+    /* 改ざん/破損コードの耐性 */
+    var okBad = c.__eval('Store.decode(Players.p1, "{broken")') === false;
+    c.__eval('Store.decode(Players.p1, JSON.stringify({v:1,c:-5,t:99,s:[300,300,300,300,300,300],m:"zz,1,1.9",q:"zz,,,,",r:-1e9}))');
+    check(okBad && c.__eval('Players.p1.coins') >= 0 && c.__eval('StatUtil.sum(Players.p1.stats)') <= 500 && c.__eval('TYPE_BY_ID[Players.p1.type] !== undefined') &&
+          c.__eval('Players.p1.slots.every(function(s){return s===null||Players.p1.moves.indexOf(s)>=0;})') && c.__eval('Players.p1.pts') >= 0, tag + '破損/改ざんコードで不正な状態になる');
+    c.__eval('Players.p1.coins = 1500; Players.p1.pts = 0; Players.p1.wins = 0; Players.p1.losses = 0; Players.p1.kills = 0; Players.p1.type = "normal"; Players.p1.moves = Moves.ids(); Players.p1.lv = {}; Loadout.setDefault(Players.p1); Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
+    W.players.p1.hp = 100;
+
+    /* 8-4. ランクマッチ(1vs1) */
+    W.players.p2.hp = 100; W.players.p2.pos = [3, 151, 3];
+    c.__eval('Players.p2.mode = "lobby"; Players.p2.coins = 1500; Players.p2.pts = 0; Players.p2.type = "normal"; Players.p2.moves = Moves.ids(); Players.p2.cd = {}; Players.p1.cd = {};');
+    check(c.__eval('Mode.pvpOk("p1","p2")') === false, tag + 'ロビー同士でPvPが成立する');
+    W.players.p1.sel = 9; c.onPlayerClick('p1', true);           // ホットバー0番: ランクマッチ参加
+    check(c.__eval('Players.p1.queued') === true, tag + 'ホットバーからランク待機に入れない');
+    c.__tick(20);
+    check(c.__eval('Players.p1.mode') === 'lobby' && c.__eval('Mode.matches.length') === 0, tag + '相手が居ないのに試合が始まる');
+    c.onPlayerChat('p1', '!cancel', 'g');
+    check(c.__eval('Players.p1.queued') === false, tag + '待機を取り消せない');
+    c.onPlayerChat('p1', '!ranked', 'g'); c.onPlayerBoughtShopItem('p2', 'Battle', 'b_ranked', {}, undefined);
+    c.__tick(20);
+    check(c.__eval('Players.p1.mode') === 'ranked' && c.__eval('Players.p2.mode') === 'ranked' && c.__eval('Mode.matches.length') === 1, tag + 'マッチングが成立しない');
+    var rk = JSON.parse(c.__eval('JSON.stringify(CFG.MODE.RANKED)'));
+    check(Math.abs(W.players.p1.pos[0] - (rk.x + 0.5)) < 12 && Math.abs(W.players.p2.pos[0] - (rk.x + 0.5)) < 12 && W.players.p1.pos[0] !== W.players.p2.pos[0], tag + 'ランク会場へ転送されない');
+    /* カウントダウン中はダメージ不可・技ロック */
+    c.__eval('Eng.refresh();');
+    check(c.__eval('Combat.hit("p1","p2",Moves.byId.n_combo,100,{quiet:true,kb:0})') === 0, tag + 'カウントダウン中にダメージが通る');
+    c.__eval('Loadout.equip(Players.p1,0,"n_dash"); Players.p1.cd={}; Players.p1.ui.mode="battle";');
+    W.players.p1.sel = 0; c.onPlayerClick('p1', true);
+    check(c.__eval('Object.keys(Players.p1.cd).length') === 0, tag + 'カウントダウン中に技が出せる');
+    c.__tick(140);
+    check(c.__eval('Mode.matches[0].state') === 'fight', tag + 'FIGHTに移行しない');
+    check(c.__eval('Mode.pvpOk("p1","p2")') === true, tag + '試合中にPvPが成立しない');
+    W.players.p2.hp = 100; W.players.p1.hp = 100;
+    c.__eval('Players.p1.type = "fire"; Eng.refresh();');
+    var hurt = c.__eval('Combat.hit("p1","p2",Moves.byId.f_dash,80,{quiet:true,kb:0})');
+    check(hurt > 0 && W.players.p2.hp < 100, tag + '試合中にダメージが通らない');
+    /* 第三者(ロビー)には当たらない */
+    W.addPlayer('p3', [0.5, 151, 0.5]); c.onPlayerJoin('p3', false);
+    c.__eval('Eng.refresh();');
+    check(c.__eval('Combat.hit("p1","p3",Moves.byId.f_dash,80,{quiet:true,kb:0})') === 0, tag + '試合外のプレイヤーにダメージが通る');
+    /* 決着: p2 を倒す */
+    var c1 = c.__eval('Players.p1.coins'), c2 = c.__eval('Players.p2.coins');
+    W.players.p2.hp = 0;
+    c.__tick(12);
+    check(c.__eval('Players.p1.wins') === 1 && c.__eval('Players.p2.losses') === 1, tag + '勝敗が記録されない');
+    check(c.__eval('Players.p1.pts') === 30 && c.__eval('Players.p2.pts') === 0, tag + 'ランクポイント p1=' + c.__eval('Players.p1.pts') + ' p2=' + c.__eval('Players.p2.pts'));
+    check(c.__eval('Players.p1.coins') === c1 + 200 && c.__eval('Players.p2.coins') === c2 + 40, tag + '勝敗コイン p1 ' + (c.__eval('Players.p1.coins') - c1) + ' / p2 ' + (c.__eval('Players.p2.coins') - c2));
+    c.__tick(130);
+    check(c.__eval('Players.p1.mode') === 'lobby' && c.__eval('Mode.matches.length') === 0, tag + '試合後にロビーへ戻らない');
+    W.players.p2.hp = 100;
+    c.__tick(10);
+    /* 離脱 = 不戦敗(相手勝利) */
+    c.__eval('Players.p1.cd={};'); W.players.p1.hp = 100; W.players.p2.hp = 100;
+    c.onPlayerChat('p1', '!ranked', 'g'); c.onPlayerChat('p2', '!ranked', 'g'); c.__tick(20);
+    check(c.__eval('Players.p1.mode') === 'ranked', tag + '2回目のマッチングが成立しない');
+    var w0 = c.__eval('Players.p1.wins');
+    c.onPlayerLeave('p2'); delete W.players.p2;
+    c.__tick(15);
+    check(c.__eval('Players.p1.wins') === w0 + 1, tag + '相手の離脱で勝利にならない');
+    c.__tick(130);
+    check(c.__eval('Players.p1.mode') === 'lobby', tag + '離脱後にロビーへ戻らない');
+    /* p2 を再入室させておく */
+    W.addPlayer('p2', [3, 151, 3]); c.onPlayerJoin('p2', false);
+    /* 昇格 */
+    c.__eval('Players.p1.pts = 95;'); W.players.p1.hp = 100;
+    var up = ev('Rank.apply(Players.p1,"win",0)');
+    check(c.__eval('Rank.name(Players.p1.pts)') === '木Ⅱ' && up.pts === 30, tag + '昇格(木Ⅰ→木Ⅱ)しない: ' + c.__eval('Rank.name(Players.p1.pts)'));
+
+    /* 8-5. 大乱闘 */
+    c.__eval('Players.p1.coins = 0; Players.p2.coins = 0; Players.p1.cd = {}; Players.p2.cd = {};');
+    c.onPlayerChat('p1', '!brawl', 'g'); c.onPlayerBoughtShopItem('p2', 'Battle', 'b_brawl', {}, undefined);
+    check(c.__eval('Players.p1.mode') === 'brawl' && c.__eval('Players.p2.mode') === 'brawl', tag + '大乱闘に参加できない');
+    var bb = JSON.parse(c.__eval('JSON.stringify(CFG.MODE.BRAWL)'));
+    check(Math.abs(W.players.p1.pos[0] - bb.x) <= bb.r && W.players.p1.pos[1] >= bb.y, tag + '大乱闘アリーナに転送されない');
+    c.__eval('Eng.refresh();');
+    check(c.__eval('Combat.hit("p1","p2",Moves.byId.n_combo,50,{quiet:true,kb:0})') === 0, tag + '参加直後の保護が効いていない');
+    c.__tick(120);
+    c.__eval('Players.p1.type = "fire"; Eng.refresh();');
+    check(c.__eval('Mode.pvpOk("p1","p2")') === true && c.__eval('Combat.hit("p1","p2",Moves.byId.f_dash,50,{quiet:true,kb:0})') > 0, tag + '大乱闘でPvPが通らない');
+    W.players.p2.hp = 1;
+    c.__eval('Eng.refresh(); Combat.hit("p1","p2",Moves.byId.f_dash,300,{quiet:true,kb:0});');
+    check(c.__eval('Players.p1.coins') === 60 && c.__eval('Players.p1.kills') >= 1, tag + '大乱闘のキルコイン: ' + c.__eval('Players.p1.coins'));
+    c.__tick(20);
+    W.players.p2.hp = 100;                         // 復活
+    c.__tick(20);
+    check(c.__eval('Players.p2.mode') === 'lobby', tag + '倒された後ロビーに戻らない');
+    check(c.__eval('Players.p1.streak') === 1, tag + '連続キル数');
+    c.onPlayerChat('p1', '!lobby', 'g');
+    check(c.__eval('Players.p1.mode') === 'lobby', tag + '大乱闘からロビーに戻れない');
+
+    /* 8-6. CPU戦(ソロ) */
+    c.__eval('Players.p1.coins = 0; Players.p1.cpuWins = 0; Players.p1.type = "fire"; Players.p1.cd = {}; Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
+    W.players.p1.hp = 100; W.players.p1.pos = [0.5, 151, 0.5];
+    W.players.p1.sel = 6; c.onPlayerClick('p1', true);            // ホットバー7番: CPU戦(ザコ)
+    check(c.__eval('Players.p1.mode') === 'cpu' && !!c.__eval('Players.p1.cpuMob') && c.__eval('Players.p1.cpuMob.tier') === 'easy', tag + 'CPU戦を開始できない');
+    var cm = ev('{type:Players.p1.cpuMob.type,hp:Players.p1.cpuMob.hp,reward:Players.p1.cpuMob.reward,id:Players.p1.cpuMob.id}');
+    check(cm.hp === 260 && cm.reward === 40 && !!c.__eval('TYPE_BY_ID["' + cm.type + '"]'), tag + 'CPUのタイプ/HP/報酬 ' + JSON.stringify(cm));
+    /* CPUが攻撃してくる */
+    W.players.p1.hp = 100;
+    c.__tick(200);
+    check(W.players.p1.hp < 100, tag + 'CPUが攻撃してこない');
+    W.players.p1.hp = 100;
+    /* 倒すと報酬 */
+    c.__eval('Eng.refresh(); var cp = Players.p1.cpuMob; for (var q = 0; q < 20 && !cp.dead; q++) Combat.hit("p1", cp.id, Moves.byId.f_dash, 100, {quiet:true,kb:0});');
+    check(c.__eval('Players.p1.coins') === 40 && c.__eval('Players.p1.cpuWins') === 1, tag + 'CPU撃破報酬 ' + c.__eval('Players.p1.coins'));
+    check(c.__eval('Players.p1.cpuMob') === null && c.__eval('Mobs.list.filter(function(m){return m.once;}).length') === 0, tag + '撃破したCPUが残る');
+    /* ボス・タイプ指定 */
+    c.onPlayerChat('p1', '!cpu boss ほのお', 'g');
+    check(c.__eval('Players.p1.cpuMob.type') === 'fire' && c.__eval('Players.p1.cpuMob.max') === 1500 && c.__eval('Players.p1.cpuMob.reward') === 350, tag + 'ボス戦の設定');
+    c.onPlayerBoughtShopItem('p1', 'Battle', 'b_cpu', {}, c.__eval('UI.cpuOptions()[12]'));
+    check(c.__eval('Players.p1.cpuMob.tier') === 'mid' && c.__eval('Mobs.list.filter(function(m){return m.once;}).length') === 1, tag + 'ショップからのCPU戦選択(強敵)・前のCPUが残る');
+    /* ロビーへ戻ると片付く */
+    c.onPlayerChat('p1', '!lobby', 'g'); c.__tick(10);
+    check(c.__eval('Mobs.list.filter(function(m){return m.once;}).length') === 0 && c.__eval('Players.p1.cpuMob') === null, tag + 'ロビー帰還でCPUが片付かない');
+    /* 他人のCPUは第三者を攻撃しない/ロビーの人は攻撃できない */
+    c.onPlayerChat('p1', '!cpu easy', 'g');
+    var hp2 = W.players.p2.hp;
+    W.players.p2.pos = [CFG_ARENA_X() + 1, 151, 0]; c.__eval('Players.p2.mode = "lobby";');
+    c.__tick(120);
+    check(W.players.p2.hp === hp2, tag + 'CPUが無関係なプレイヤーを攻撃した');
+    c.onPlayerLeave('p1'); delete W.players.p1; c.__tick(15);
+    check(c.__eval('Mobs.list.filter(function(m){return m.once;}).length') === 0, tag + '離脱したプレイヤーのCPUが残る');
+    W.addPlayer('p1', [0.5, 151, 0.5], [1, 0, 0]); c.onPlayerJoin('p1', false); c.__tick(10);
+    W.players.p2.pos = [0.5, 151, 0.5];
+    c.__eval('Players.p1.moves = Moves.ids();');
+
     /* 離脱後の後始末 */
     c.onPlayerLeave('p2');
     delete W.players.p2;
@@ -422,7 +726,7 @@ function run(code) {
     }
   });
 
-  var summary = '相性100通り一致 / 50技+SS検証 / 全' + 52 + '技×2モード発動 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
+  var summary = '相性100通り一致 / 50技+S/SS検証 / 全59技×2モード発動 / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・CPU戦 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
   return { ok: failures.length === 0, failures: failures, notes: notes, summary: summary };
 }
 

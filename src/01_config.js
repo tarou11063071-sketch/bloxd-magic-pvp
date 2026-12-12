@@ -9,7 +9,7 @@
  * ===================================================================== */
 
 var CFG = {
-  VERSION: '0.1.0',
+  VERSION: '0.2.0',
   PREFIX: '!',
   /* ステータス配分・技の編成・タイプ変更をロビー(安全地帯)内に限るか */
   MENU_LOBBY_ONLY: true,
@@ -34,7 +34,56 @@ var CFG = {
   /* ---- ショップUI(Bキー) ---- */
   SHOP: {
     IMAGE: 'info-circle',      // ショップタイルのアイコン名(公式ドキュメント記載の例)
-    CAT: { stats: 'Stats', moves: 'Moves', type: 'Type', info: 'Info' }
+    CAT: { battle: 'Battle', gacha: 'Gacha', up: 'Upgrade', moves: 'Moves', stats: 'Stats', type: 'Type', info: 'Info' }
+  },
+
+  /* ---- 経済: コイン / ガチャ / 技レベル ---- */
+  ECON: {
+    START_COINS: 1500,
+    /* ガチャ: cost=1回, ten=10連の価格, cats=対象カテゴリ */
+    GACHA: {
+      move:  { name: '技ガチャ',       desc: '物理・特殊の技が出る',     cost: 300, ten: 2700, cats: ['phys', 'spec'] },
+      magic: { name: '魔法ガチャ',     desc: '攻撃魔法・補助魔法が出る', cost: 300, ten: 2700, cats: ['atkMagic', 'support'] },
+      mix:   { name: 'ミックスガチャ', desc: '技も魔法も出る',           cost: 250, ten: 2250, cats: ['phys', 'spec', 'atkMagic', 'support'] }
+    },
+    /* 技ランク別の排出確率(%)。合計100。該当ランクが空なら一段下から出す */
+    RATE: { C: 52, B: 30, A: 13, S: 4.5, SS: 0.5 },
+    DUP_REFUND: 0.5,           // 重複でLv5の時、ガチャ代のこの割合をコインで返す(技ガチャ基準)
+    MAX_LV: 5,
+    /* Lv→Lv+1の強化費 = LV_COST[ランク] × 現在Lv */
+    LV_COST: { C: 100, B: 200, A: 400, S: 800, SS: 1500 },
+    LV_POWER: 0.08,            // 1Lvごとに威力 +8%
+    LV_CT: 0.05,               // 1Lvごとに CT -5%
+    LV_DUR: 0.10               // 1Lvごとに魔法の効果時間 +10%
+  },
+
+  /* ---- バトルモード ---- */
+  MODE: {
+    /* 大乱闘アリーナ / ランクマッチアリーナ。CPU戦は ARENA(試し撃ち兼用) を使う */
+    BRAWL:  { x: 140, y: 150, z: 0, r: 22 },
+    RANKED: { x: 220, y: 150, z: 0, r: 13 },
+    BRAWL_KILL_COIN: 60,
+    BRAWL_STREAK_BONUS: 15,    // 連続キル1つにつき加算(最大+90)
+    RANKED_WIN:  { pts: 30, coin: 200 },
+    RANKED_LOSE: { pts: -18, coin: 40 },
+    RANKED_DRAW: { pts: 0, coin: 80 },
+    RANKED_COUNTDOWN_MS: 4000,
+    RANKED_MAX_MS: 120000,
+    CPU_TIERS: {
+      easy: { name: 'ザコ',   hp: 260,  atk: 70,  def: 80,  power: 0.6, gapMs: 3200, reward: 40,  label: 'Lv1' },
+      mid:  { name: '強敵',   hp: 520,  atk: 110, def: 110, power: 0.85, gapMs: 2600, reward: 110, label: 'Lv2' },
+      boss: { name: 'ボス',   hp: 1500, atk: 150, def: 160, power: 1.1, gapMs: 1800, reward: 350, label: 'BOSS' }
+    },
+    CPU_RANGE: 15
+  },
+
+  /* ---- データ保存 ---- */
+  SAVE: {
+    SLOT: 30,                  // セーブデータを格納する非表示スロット(インベントリ)
+    ITEM: ['Paper', 'Stick'],
+    AUTOSAVE_MS: 20000,
+    NATIVE_GET: ['getPlayerPersistentData', 'getPersistentPlayerData', 'getPlayerPersistedData'],
+    NATIVE_SET: ['setPlayerPersistentData', 'setPersistentPlayerData', 'setPlayerPersistedData']
   },
 
   /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
@@ -77,7 +126,7 @@ var CFG = {
     warp:     ['Ender Pearl', 'Stick'],
     ui:       ['Stick']
   },
-  MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'] },
+  MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'], boss: ['Draugr Zombie', 'Zombie'] },
   EFFECT: { speed: 'Speed', slow: 'Slowness', jump: 'Jump Boost', regen: 'Regeneration' },
   SOUND: {
     hit:   ['hitHurt'],
@@ -395,4 +444,39 @@ A.createMesh = function (spec) {
     mesh: 'BloxdBlock', blockName: spec.block, scale: spec.size,
     physics: false, hideDist: CFG.MESH.HIDE_DIST
   });
+};
+
+/* ---- 入室時の初期化(インベントリ全削除 / サバイバル+アドベンチャー) ---- */
+A.clearInv = function (id) {
+  var ok = A.call('clearInventory', false, function () { api.clearInventory(id); return true; });
+  if (!ok) for (var s = 0; s < 40; s++) A.clearSlot(id, s);
+  return ok;
+};
+
+/* サバイバル(HPあり)+アドベンチャー(ブロック破壊/設置不可)。ゲームモード専用APIがあれば優先し、
+ * 無ければクライアントオプション(canChange:false)で近い状態にする。どちらも失敗してもワールドは止まらない */
+A.survivalAdventure = function (id) {
+  var done = false, names = ['setGameMode', 'setPlayerGameMode'], i;
+  for (i = 0; i < names.length && !done; i++) {
+    if (A.has(names[i])) {
+      try { api[names[i]](id, 'survival'); done = true; } catch (e) { Dbg.fail(names[i]); }
+    }
+  }
+  A.call('setClientOptions', null, function () { api.setClientOptions(id, { canChange: false }); });
+  return done;
+};
+
+A.dbId = function (id) {
+  var d = A.has('getPlayerDbId') ? safe(function () { return api.getPlayerDbId(id); }, null) : null;
+  return d ? String(d) : null;
+};
+
+/* 体力を全回復 */
+A.healFull = function (id) {
+  var mx = A.maxHealth(id);
+  A.call('setHealth', null, function () { api.setHealth(id, mx); });
+};
+
+A.getItemSlot = function (id, slot) {
+  return A.call('getItemSlot', null, function () { return api.getItemSlot(id, slot); });
 };

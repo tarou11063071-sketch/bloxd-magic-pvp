@@ -1,4 +1,4 @@
-// 特殊・魔法PvP — Bloxd.io World Code (v0.1.0)
+// 特殊・魔法PvP — Bloxd.io World Code (v0.2.0)
 // このファイルは build.js が src/ から自動生成しています。直接編集せず src/ を編集してください。
 // 使い方: 内容を丸ごと World Code に貼り付けるだけ。
 
@@ -14,7 +14,7 @@
  * ===================================================================== */
 
 var CFG = {
-  VERSION: '0.1.0',
+  VERSION: '0.2.0',
   PREFIX: '!',
   /* ステータス配分・技の編成・タイプ変更をロビー(安全地帯)内に限るか */
   MENU_LOBBY_ONLY: true,
@@ -39,7 +39,56 @@ var CFG = {
   /* ---- ショップUI(Bキー) ---- */
   SHOP: {
     IMAGE: 'info-circle',      // ショップタイルのアイコン名(公式ドキュメント記載の例)
-    CAT: { stats: 'Stats', moves: 'Moves', type: 'Type', info: 'Info' }
+    CAT: { battle: 'Battle', gacha: 'Gacha', up: 'Upgrade', moves: 'Moves', stats: 'Stats', type: 'Type', info: 'Info' }
+  },
+
+  /* ---- 経済: コイン / ガチャ / 技レベル ---- */
+  ECON: {
+    START_COINS: 1500,
+    /* ガチャ: cost=1回, ten=10連の価格, cats=対象カテゴリ */
+    GACHA: {
+      move:  { name: '技ガチャ',       desc: '物理・特殊の技が出る',     cost: 300, ten: 2700, cats: ['phys', 'spec'] },
+      magic: { name: '魔法ガチャ',     desc: '攻撃魔法・補助魔法が出る', cost: 300, ten: 2700, cats: ['atkMagic', 'support'] },
+      mix:   { name: 'ミックスガチャ', desc: '技も魔法も出る',           cost: 250, ten: 2250, cats: ['phys', 'spec', 'atkMagic', 'support'] }
+    },
+    /* 技ランク別の排出確率(%)。合計100。該当ランクが空なら一段下から出す */
+    RATE: { C: 52, B: 30, A: 13, S: 4.5, SS: 0.5 },
+    DUP_REFUND: 0.5,           // 重複でLv5の時、ガチャ代のこの割合をコインで返す(技ガチャ基準)
+    MAX_LV: 5,
+    /* Lv→Lv+1の強化費 = LV_COST[ランク] × 現在Lv */
+    LV_COST: { C: 100, B: 200, A: 400, S: 800, SS: 1500 },
+    LV_POWER: 0.08,            // 1Lvごとに威力 +8%
+    LV_CT: 0.05,               // 1Lvごとに CT -5%
+    LV_DUR: 0.10               // 1Lvごとに魔法の効果時間 +10%
+  },
+
+  /* ---- バトルモード ---- */
+  MODE: {
+    /* 大乱闘アリーナ / ランクマッチアリーナ。CPU戦は ARENA(試し撃ち兼用) を使う */
+    BRAWL:  { x: 140, y: 150, z: 0, r: 22 },
+    RANKED: { x: 220, y: 150, z: 0, r: 13 },
+    BRAWL_KILL_COIN: 60,
+    BRAWL_STREAK_BONUS: 15,    // 連続キル1つにつき加算(最大+90)
+    RANKED_WIN:  { pts: 30, coin: 200 },
+    RANKED_LOSE: { pts: -18, coin: 40 },
+    RANKED_DRAW: { pts: 0, coin: 80 },
+    RANKED_COUNTDOWN_MS: 4000,
+    RANKED_MAX_MS: 120000,
+    CPU_TIERS: {
+      easy: { name: 'ザコ',   hp: 260,  atk: 70,  def: 80,  power: 0.6, gapMs: 3200, reward: 40,  label: 'Lv1' },
+      mid:  { name: '強敵',   hp: 520,  atk: 110, def: 110, power: 0.85, gapMs: 2600, reward: 110, label: 'Lv2' },
+      boss: { name: 'ボス',   hp: 1500, atk: 150, def: 160, power: 1.1, gapMs: 1800, reward: 350, label: 'BOSS' }
+    },
+    CPU_RANGE: 15
+  },
+
+  /* ---- データ保存 ---- */
+  SAVE: {
+    SLOT: 30,                  // セーブデータを格納する非表示スロット(インベントリ)
+    ITEM: ['Paper', 'Stick'],
+    AUTOSAVE_MS: 20000,
+    NATIVE_GET: ['getPlayerPersistentData', 'getPersistentPlayerData', 'getPlayerPersistedData'],
+    NATIVE_SET: ['setPlayerPersistentData', 'setPersistentPlayerData', 'setPlayerPersistedData']
   },
 
   /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
@@ -82,7 +131,7 @@ var CFG = {
     warp:     ['Ender Pearl', 'Stick'],
     ui:       ['Stick']
   },
-  MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'] },
+  MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'], boss: ['Draugr Zombie', 'Zombie'] },
   EFFECT: { speed: 'Speed', slow: 'Slowness', jump: 'Jump Boost', regen: 'Regeneration' },
   SOUND: {
     hit:   ['hitHurt'],
@@ -400,6 +449,41 @@ A.createMesh = function (spec) {
     mesh: 'BloxdBlock', blockName: spec.block, scale: spec.size,
     physics: false, hideDist: CFG.MESH.HIDE_DIST
   });
+};
+
+/* ---- 入室時の初期化(インベントリ全削除 / サバイバル+アドベンチャー) ---- */
+A.clearInv = function (id) {
+  var ok = A.call('clearInventory', false, function () { api.clearInventory(id); return true; });
+  if (!ok) for (var s = 0; s < 40; s++) A.clearSlot(id, s);
+  return ok;
+};
+
+/* サバイバル(HPあり)+アドベンチャー(ブロック破壊/設置不可)。ゲームモード専用APIがあれば優先し、
+ * 無ければクライアントオプション(canChange:false)で近い状態にする。どちらも失敗してもワールドは止まらない */
+A.survivalAdventure = function (id) {
+  var done = false, names = ['setGameMode', 'setPlayerGameMode'], i;
+  for (i = 0; i < names.length && !done; i++) {
+    if (A.has(names[i])) {
+      try { api[names[i]](id, 'survival'); done = true; } catch (e) { Dbg.fail(names[i]); }
+    }
+  }
+  A.call('setClientOptions', null, function () { api.setClientOptions(id, { canChange: false }); });
+  return done;
+};
+
+A.dbId = function (id) {
+  var d = A.has('getPlayerDbId') ? safe(function () { return api.getPlayerDbId(id); }, null) : null;
+  return d ? String(d) : null;
+};
+
+/* 体力を全回復 */
+A.healFull = function (id) {
+  var mx = A.maxHealth(id);
+  A.call('setHealth', null, function () { api.setHealth(id, mx); });
+};
+
+A.getItemSlot = function (id, slot) {
+  return A.call('getItemSlot', null, function () { return api.getItemSlot(id, slot); });
 };
 
 // ======================== 02_types.js ========================
@@ -1003,7 +1087,8 @@ Ent.stat = function (id, key) {
     var pa = TYPE_BY_ID[P.type].passive;
     if (key === 'def' && pa.defMult) v *= pa.defMult;
   } else {
-    v = MOB_STATS[key] || 100;
+    var mm = Mobs.byId[id];
+    v = (mm && mm.stats && mm.stats[key]) || MOB_STATS[key] || 100;
   }
   return v * Status.mult(id, key);
 };
@@ -1101,7 +1186,7 @@ Eng.cone = function (src, pos, dir, range, cosMin) {
   var out = [], hd = V.hdir(dir), i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var vx = t.center[0] - pos[0], vz = t.center[2] - pos[2], dy = t.center[1] - (pos[1] + 0.9);
     var d = Math.sqrt(vx * vx + vz * vz);
     if (d > range + 0.5 || Math.abs(dy) > 3.2) continue;
@@ -1120,7 +1205,7 @@ Eng.cone3 = function (src, origin, dir, range, cosMin) {
   var out = [], i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var v = V.sub(t.center, origin), d = V.len(v);
     if (d > range) continue;
     if (d > 1.5 && V.dot(v, dir) / d < cosMin) continue;
@@ -1135,7 +1220,7 @@ Eng.radius = function (src, pos, r) {
   var out = [], i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var dx = t.center[0] - pos[0], dz = t.center[2] - pos[2];
     if (Math.sqrt(dx * dx + dz * dz) <= r + 0.4 && Math.abs(t.center[1] - pos[1]) <= r + 2.5) out.push(t);
   }
@@ -1217,10 +1302,13 @@ Combat.canHit = function (src, tgt) {
   var s = St[tgt];
   if (s && s.invuln > U.now()) return false;
   if (Players[tgt]) {
+    if (Players[src] && !Mode.pvpOk(src, tgt)) return false;     // PvPはランク対戦相手/大乱闘の参加者同士のみ
     var tp = A.pos(tgt);
     if (tp && Eng.inSafe(tp)) return false;
     var sp = A.pos(src);
     if (sp && Eng.inSafe(sp)) return false;
+  } else if (Players[src] && Players[src].mode === 'lobby') {
+    return false;                                                 // ロビーからは何も攻撃できない
   }
   return true;
 };
@@ -1242,6 +1330,7 @@ Combat.applyDamage = function (id, pts, src, mvName) {
 };
 
 Combat.announceKill = function (src, id, mvName) {
+  safe(function () { Mode.onKill(src, id); }, null, 'onKill');
   A.broadcast('★ ' + Ent.label(src) + ' が ' + Ent.label(id) + ' を倒した！' + (mvName ? '（' + mvName + '）' : ''), '#ffd070');
 };
 
@@ -1359,14 +1448,24 @@ Combat.heal = function (id, pts) {
  * Mobs: タイプ持ちダミー / CPUモブ（HPは仮想）
  * ------------------------------------------------------------------- */
 Mobs.spawn = function (o) {
-  /* o: { kind:'dummy'|'cpu', type, pos, label } */
+  /* o: { kind:'dummy'|'cpu', type, pos, label, hp, stats, reward, owner, tier } */
   var label = o.label || ((o.kind === 'cpu' ? 'CPU' : 'ダミー') + '[' + TYPE_BY_ID[o.type].name + ']');
+  var hp = o.hp || CFG.BAL.MOB_HP;
   var id = A.spawnMob(o.kind, o.pos, label);
-  var m = { id: id, kind: o.kind, type: o.type, hp: CFG.BAL.MOB_HP, max: CFG.BAL.MOB_HP, home: o.pos,
+  var m = { id: id, kind: o.kind, type: o.type, hp: hp, max: hp, home: o.pos, stats: o.stats || null,
+            reward: o.reward || 0, owner: o.owner || null, tier: o.tier || null, once: !!o.once, atkAt: 0,
             dead: !id, label: label, respawnAt: id ? 0 : U.now() + 3000, miss: 0, spec: o };
   if (id) Mobs.byId[id] = m;
   Mobs.list.push(m);
   return m;
+};
+
+/* 使い捨てモブ(CPU戦)の完全撤去 */
+Mobs.drop = function (m) {
+  if (m.id !== null && m.id !== undefined) { A.remove(m.id); delete Mobs.byId[m.id]; Status.clear(m.id); }
+  m.id = null; m.dead = true; m.gone = true;
+  var k = Mobs.list.indexOf(m);
+  if (k >= 0) Mobs.list.splice(k, 1);
 };
 
 Mobs.hurt = function (id, pts, src, mvName) {
@@ -1383,6 +1482,31 @@ Mobs.die = function (m, src, mvName) {
   m.id = null;
   m.respawnAt = U.now() + CFG.BAL.RESPAWN_MOB_MS;
   if (src && Players[src]) A.fly(src, m.label + ' 撃破！', '#ffd070', 1000);
+  safe(function () { Mode.onMobDie(m, src); }, null, 'onMobDie');
+  if (m.once) Mobs.drop(m);
+};
+
+/* CPUの攻撃: 自分のタイプの技を一定間隔で撃つ(近くのCPU戦参加者へ) */
+Mobs.attack = function (m, p) {
+  var t = U.now();
+  if (t < m.atkAt) return;
+  var T = m.tier ? CFG.MODE.CPU_TIERS[m.tier] : null;
+  if (!T) return;
+  var best = null, bd = CFG.MODE.CPU_RANGE;
+  for (var i = 0; i < Eng.snap.length; i++) {
+    var e = Eng.snap[i];
+    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'cpu') continue;
+    if (m.owner && e.id !== m.owner) continue;
+    var d = V.dist(e.center, p);
+    if (d < bd) { bd = d; best = e; }
+  }
+  if (!best) return;
+  m.atkAt = t + T.gapMs;
+  var list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
+  var mv = list.length ? U.pick(list) : Moves.list[0];
+  var power = Math.min(mv.power, 90) * T.power;
+  Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
+  Combat.hit(m.id, best.id, mv, power, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
 };
 
 Mobs.update = function () {
@@ -1390,18 +1514,22 @@ Mobs.update = function () {
   for (var i = 0; i < Mobs.list.length; i++) {
     var m = Mobs.list[i];
     if (m.dead) {
-      if (t >= m.respawnAt && Eng.nearPlayer(m.home, 90)) {
+      if (!m.once && t >= m.respawnAt && Eng.nearPlayer(m.home, 90)) {
         var id = A.spawnMob(m.kind, m.home, m.label);
         if (id) { m.id = id; m.dead = false; m.hp = m.max; Mobs.byId[id] = m; }
         else m.respawnAt = t + 3000;
       }
       continue;
     }
-    if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     var p = A.pos(m.id);
+    if (p && m.tier && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
+    if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     if (!p) {
       m.miss++;
-      if (m.miss >= 3) { delete Mobs.byId[m.id]; m.id = null; m.dead = true; m.respawnAt = t + 1500; m.miss = 0; }
+      if (m.miss >= 3) {
+        if (m.once) { Mobs.drop(m); i--; continue; }
+        delete Mobs.byId[m.id]; m.id = null; m.dead = true; m.respawnAt = t + 1500; m.miss = 0;
+      }
       continue;
     }
     m.miss = 0;
@@ -1612,6 +1740,28 @@ function defineMove(d) {
   return d;
 }
 
+/* 技レベル(Lv1〜5)を反映した技定義(コピー)。威力UP / CT短縮 / 魔法の効果時間UP */
+Moves._lv = {};
+Moves.at = function (mv, lv) {
+  lv = U.clamp(Math.round(lv || 1), 1, CFG.ECON.MAX_LV);
+  if (lv === 1) return mv;
+  var key = mv.id + '@' + lv, c = Moves._lv[key];
+  if (c) return c;
+  var E = CFG.ECON, n = lv - 1;
+  c = {};
+  for (var k in mv) c[k] = mv[k];
+  c.lv = lv;
+  if (mv.kind !== 'ohko') {
+    c.power = Math.round(mv.power * (1 + E.LV_POWER * n));
+    if (mv.strike) c.strike = Math.round(mv.strike * (1 + E.LV_POWER * n));
+  }
+  c.ct = U.r1(mv.ct * (1 - E.LV_CT * n));
+  if (mv.dur && CATS[mv.cat].magic) c.dur = U.r1(mv.dur * (1 + E.LV_DUR * n));
+  Moves._lv[key] = c;
+  return c;
+};
+Moves.lvOf = function (P, mid) { return (P.lv && P.lv[mid]) || 1; };
+
 /* ---------------------------------------------------------------------
  * 発動
  * ------------------------------------------------------------------- */
@@ -1631,8 +1781,11 @@ Eng.cast = function (id, slot) {
   if (!mid) { A.fly(id, 'この枠に技が無い（メニューで編成）', '#aaaaaa'); return false; }
   var mv = Moves.byId[mid];
   if (!mv) return false;
+  mv = Moves.at(mv, Moves.lvOf(P, mid));
   var t = U.now();
   if (!Ent.alive(id)) return false;
+  if (P.mode === 'lobby' && mv.cat !== 'support') { A.fly(id, 'ロビーでは攻撃技は使えない（バトルへ！）', '#aaaaaa', 800); return false; }
+  if ((P.lockUntil || 0) > t) { A.fly(id, '開始までお待ちください…', '#aaaaaa', 500); return false; }
   if (Status.isBound(id)) { A.fly(id, '拘束中で技が出せない！', '#9ff0ff', 700); return false; }
   if ((P.cd[mid] || 0) > t) {
     A.fly(id, mv.name + ' …あと' + U.r1((P.cd[mid] - t) / 1000) + '秒', '#aaaaaa', 500);
@@ -2192,6 +2345,22 @@ M({ id: 'gh_sky',    name: 'ファントムレイン',   type: 'ghost', cat: 'at
 M({ id: 'gh_summon', name: 'ナイトサモン',       type: 'ghost', cat: 'support',  rank: 'A', kind: 'summon',    power: 100, range: 20,  ct: 17, n: 3, dur: 14,
     desc: '夜の使い魔を3体召喚して敵を追わせる' });
 
+/* ------------------- S ランク(ガチャ専用・計7技) ------------------- */
+M({ id: 'n_judge',  name: 'ジャッジメントエッジ', type: 'normal',   cat: 'phys',     rank: 'S', kind: 'combo',     power: 165, range: 4,  ct: 22, hits: 6, gap: 0.15, lunge: 4, kb: 9,
+    desc: '裁きの刃で6連斬り' });
+M({ id: 'e_rail',   name: 'レールカノン',         type: 'electric', cat: 'spec',     rank: 'S', kind: 'beam',      power: 210, range: 30, ct: 25, width: 1.6, windup: 0.4, kb: 10,
+    desc: '超高電圧の閃光で一直線に貫く' });
+M({ id: 'w_tide',   name: 'タイダル・ドミニオン', type: 'water',    cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 170, range: 20, ct: 24, radius: 5.5, dur: 7, tick: 0.5,
+    desc: '大海の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'd_abyss',  name: 'アビス・コラプス',     type: 'dark',     cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 190, range: 20, ct: 27, radius: 5, dur: 6, tick: 0.5, pull: 4,
+    desc: '深淵を開き、敵を引き込んで継続ダメージ' });
+M({ id: 's_dome',   name: 'フォートレス・ドーム', type: 'steel',    cat: 'support',  rank: 'S', kind: 'barrier',   power: 260, range: 0,  ct: 22, dur: 10,
+    desc: '要塞の障壁で超大ダメージを吸収' });
+M({ id: 'g_yggdra', name: 'ユグドラシルの恵み',   type: 'grass',    cat: 'support',  rank: 'S', kind: 'healZone',  power: 200, range: 5,  ct: 24, radius: 5, dur: 10, tick: 0.6,
+    desc: '世界樹の癒やしで広範囲を長時間回復' });
+M({ id: 'gh_requiem', name: 'レクイエム・サモン', type: 'ghost',    cat: 'support',  rank: 'S', kind: 'summon',    power: 150, range: 22, ct: 26, n: 5, dur: 16,
+    desc: '亡霊の軍勢を5体召喚して敵を追わせる' });
+
 /* ------------------- テスト用 SS（初期所持・計2技） ------------------- */
 M({ id: 'i_zero',  name: 'ぜったいれいど',     type: 'ice',  cat: 'spec',     rank: 'SS', kind: 'ohko',    power: 9999, range: 16, ct: 40, windup: 0.9, cone: 0.93,
     desc: '【一撃必殺】詠唱後、正面の敵を氷結粉砕。バリアで防げる' });
@@ -2204,16 +2373,684 @@ M({ id: 'f_ragna', name: 'ラグナロク・メテオ', type: 'fire', cat: 'atkM
 Moves.ids = function () { return Moves.list.map(function (m) { return m.id; }); };
 Moves.ofType = function (type) { return Moves.list.filter(function (m) { return m.type === type; }); };
 
-/* 初回参加時の所持技: 全技(ランクC〜A 50技 + テストSS) */
-Moves.initialOwned = function () { return Moves.ids(); };
-
-/* そのタイプの標準編成(通常のC〜A技を定義順に5つ) */
-Moves.defaultLoadout = function (type) {
-  var l = Moves.ofType(type).filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S'; });
-  return l.slice(0, CFG.SKILL_SLOTS).map(function (m) { return m.id; });
+/* 初回参加時の所持技(スターター): ランクCの全技 + 各タイプの先頭1技 */
+Moves.initialOwned = function () {
+  var out = [], seen = {};
+  Moves.list.forEach(function (m) { if (m.rank === 'C' && !seen[m.id]) { seen[m.id] = 1; out.push(m.id); } });
+  TYPE_IDS.forEach(function (t) {
+    var l = Moves.ofType(t).filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S'; });
+    if (l.length && !seen[l[0].id]) { seen[l[0].id] = 1; out.push(l[0].id); }
+  });
+  return out;
 };
 
-// ======================== 06_ui.js ========================
+/* そのタイプの標準編成: 所持している技のうち、そのタイプ → 他タイプの順(C〜A技を定義順)で5つ。
+ * owned を省略すると全技から選ぶ */
+Moves.defaultLoadout = function (type, owned) {
+  var has = function (m) { return !owned || owned.indexOf(m.id) >= 0; };
+  var pool = Moves.list.filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S' && has(m); });
+  var own = pool.filter(function (m) { return m.type === type; });
+  var rest = pool.filter(function (m) { return m.type !== type; });
+  return own.concat(rest).slice(0, CFG.SKILL_SLOTS).map(function (m) { return m.id; });
+};
+
+// ======================== 06_progress.js ========================
+/* =====================================================================
+ * 特殊・魔法PvP  06_progress.js
+ *   成長要素: コイン / ガチャ(3種) / 技レベル(Lv1〜5) / ランク / データ保存
+ *
+ *   Eco   コインの増減           Gacha  ガチャ抽選          Lv   技の強化
+ *   Rank  木〜ムーンオーブ(各Ⅰ〜Ⅲ)  Store  永続保存(コイン/所持技/技Lv/タイプ/配分/ランク)
+ * ===================================================================== */
+
+/* ---------------------------------------------------------------------
+ * Eco: コイン
+ * ------------------------------------------------------------------- */
+var Eco = {};
+
+Eco.add = function (P, n, why) {
+  n = Math.round(n);
+  if (!n) return;
+  P.coins = Math.max(0, (P.coins || 0) + n);
+  Store.touch(P);
+};
+Eco.can = function (P, n) { return (P.coins || 0) >= n; };
+Eco.pay = function (P, n) {
+  if (!Eco.can(P, n)) return false;
+  P.coins -= n;
+  Store.touch(P);
+  return true;
+};
+Eco.fmt = function (n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
+
+/* ---------------------------------------------------------------------
+ * Lv: 技レベル Lv1〜Lv5
+ *   威力 +8%/Lv ・ CT -5%/Lv ・ 魔法の効果時間 +10%/Lv  (Moves.at が反映)
+ * ------------------------------------------------------------------- */
+var Lv = {};
+
+Lv.get = function (P, mid) { return Moves.lvOf(P, mid); };
+Lv.isMax = function (P, mid) { return Lv.get(P, mid) >= CFG.ECON.MAX_LV; };
+Lv.cost = function (P, mid) {
+  var mv = Moves.byId[mid];
+  return CFG.ECON.LV_COST[mv.rank] * Lv.get(P, mid);
+};
+
+/* 次のLvで何が良くなるか(表示用) */
+Lv.effectText = function (mv, lv) {
+  var E = CFG.ECON, a = Moves.at(mv, lv), b = Moves.at(mv, Math.min(CFG.ECON.MAX_LV, lv + 1));
+  var parts = [];
+  if (mv.kind !== 'ohko') parts.push((mv.cat === 'support' ? '効果' : '威力') + ' ' + a.power + '→' + b.power);
+  parts.push('CT ' + a.ct + 's→' + b.ct + 's');
+  if (mv.dur && CATS[mv.cat].magic) parts.push('持続 ' + a.dur + 's→' + b.dur + 's');
+  return parts.join(' / ');
+};
+
+Lv.up = function (P, mid) {
+  var mv = Moves.byId[mid];
+  if (!mv || P.moves.indexOf(mid) < 0) return { ok: false, msg: 'その技は未所持です' };
+  if (Lv.isMax(P, mid)) return { ok: false, msg: mv.name + ' はすでに最大(Lv' + CFG.ECON.MAX_LV + ')です' };
+  var cost = Lv.cost(P, mid);
+  if (!Eco.can(P, cost)) return { ok: false, msg: 'コイン不足: 必要 ' + Eco.fmt(cost) + ' / 所持 ' + Eco.fmt(P.coins) };
+  var cur = Lv.get(P, mid);
+  Eco.pay(P, cost);
+  P.lv[mid] = cur + 1;
+  return { ok: true, msg: mv.name + ' が Lv' + (cur + 1) + ' に強化！ (-' + Eco.fmt(cost) + 'コイン) ' + Lv.effectText(mv, cur + 1) };
+};
+
+/* ---------------------------------------------------------------------
+ * Gacha: 技ガチャ(物理・特殊) / 魔法ガチャ(攻撃魔法・補助魔法) / ミックス
+ * ------------------------------------------------------------------- */
+var Gacha = {};
+
+Gacha.kinds = function () { return Object.keys(CFG.ECON.GACHA); };
+
+Gacha.rollRank = function (minRank) {
+  var R = CFG.ECON.RATE, total = 0, k, i;
+  for (i = 0; i < RANK_ORDER.length; i++) total += R[RANK_ORDER[i]];
+  var x = Math.random() * total;
+  var got = 'C';
+  for (i = 0; i < RANK_ORDER.length; i++) {
+    k = RANK_ORDER[i];
+    if (x < R[k]) { got = k; break; }
+    x -= R[k];
+  }
+  if (minRank && RANK_ORDER.indexOf(got) < RANK_ORDER.indexOf(minRank)) got = minRank;
+  return got;
+};
+
+/* そのランクの排出候補。空なら 一段下 → 一段上 の順に探す(技が増えるまでの暫定措置) */
+Gacha.pool = function (kind, rank) {
+  var cats = CFG.ECON.GACHA[kind].cats;
+  var at = function (r) { return Moves.list.filter(function (m) { return m.rank === r && cats.indexOf(m.cat) >= 0; }); };
+  var idx = RANK_ORDER.indexOf(rank), i, l;
+  for (i = idx; i >= 0; i--) { l = at(RANK_ORDER[i]); if (l.length) return l; }
+  for (i = idx + 1; i < RANK_ORDER.length; i++) { l = at(RANK_ORDER[i]); if (l.length) return l; }
+  return [];
+};
+
+Gacha.price = function (kind, n) {
+  var g = CFG.ECON.GACHA[kind];
+  return n >= 10 ? g.ten : g.cost * n;
+};
+
+/* 抽選して付与。n=1 or 10。10連は B以上を1つ保証。 */
+Gacha.pull = function (P, kind, n) {
+  var g = CFG.ECON.GACHA[kind];
+  if (!g) return { ok: false, msg: '不明なガチャ' };
+  n = n >= 10 ? 10 : 1;
+  var price = Gacha.price(kind, n);
+  if (!Eco.can(P, price)) return { ok: false, msg: 'コイン不足: 必要 ' + Eco.fmt(price) + ' / 所持 ' + Eco.fmt(P.coins) };
+  Eco.pay(P, price);
+  var results = [], i, anyB = false;
+  for (i = 0; i < n; i++) {
+    var need = (n === 10 && i === 9 && !anyB) ? 'B' : null;
+    var rank = Gacha.rollRank(need);
+    var pool = Gacha.pool(kind, rank);
+    if (!pool.length) continue;
+    var mv = U.pick(pool);
+    if (RANK_ORDER.indexOf(mv.rank) >= 1) anyB = true;
+    var r = { mv: mv, isNew: false, lvUp: false, refund: 0 };
+    if (P.moves.indexOf(mv.id) < 0) {
+      P.moves.push(mv.id);
+      r.isNew = true;
+    } else if (Lv.get(P, mv.id) < CFG.ECON.MAX_LV) {
+      P.lv[mv.id] = Lv.get(P, mv.id) + 1;      // 重複 → 技レベル+1
+      r.lvUp = true;
+    } else {
+      r.refund = Math.round(g.cost * CFG.ECON.DUP_REFUND);   // Lv最大の重複 → コイン還元
+      P.coins += r.refund;
+    }
+    results.push(r);
+  }
+  P.pulls = (P.pulls || 0) + results.length;
+  Store.touch(P);
+  return { ok: true, kind: kind, n: n, price: price, results: results };
+};
+
+Gacha.resultLine = function (r, P) {
+  var mv = r.mv, t = TYPE_BY_ID[mv.type];
+  var tag = r.isNew ? 'NEW! ' : (r.lvUp ? 'Lv UP→' + Lv.get(P, mv.id) + ' ' : '重複 +' + r.refund + 'c ');
+  return '[' + mv.rank + '] ' + mv.name + ' (' + t.name + '・' + CATS[mv.cat].name + ') ' + tag;
+};
+
+/* 結果をチャット/画面に出し、ショップ表示用の短い要約を返す */
+Gacha.announce = function (P, res) {
+  var best = null, i, lines = [];
+  for (i = 0; i < res.results.length; i++) {
+    var r = res.results[i];
+    if (!best || RANK_ORDER.indexOf(r.mv.rank) > RANK_ORDER.indexOf(best.mv.rank)) best = r;
+    var showAll = res.results.length === 1 || RANK_ORDER.indexOf(r.mv.rank) >= 2 || r.isNew;
+    if (showAll) A.msg(P.id, Gacha.resultLine(r, P), RANKS[r.mv.rank].color);
+    lines.push(r.mv.name);
+  }
+  if (res.results.length > 1) {
+    var cnt = {};
+    res.results.forEach(function (r) { cnt[r.mv.rank] = (cnt[r.mv.rank] || 0) + 1; });
+    A.msg(P.id, '10連結果: ' + RANK_ORDER.map(function (k) { return k + '×' + (cnt[k] || 0); }).join(' '), '#ffffff');
+  }
+  if (best) {
+    A.fly(P.id, '[' + best.mv.rank + '] ' + best.mv.name + (best.isNew ? ' 入手！' : ''), RANKS[best.mv.rank].color, 1400);
+    if (RANK_ORDER.indexOf(best.mv.rank) >= 3) A.broadcast('★ ' + A.name(P.id) + ' が [' + best.mv.rank + '] ' + best.mv.name + ' を引き当てた！', RANKS[best.mv.rank].color);
+  }
+  A.msg(P.id, '所持コイン ' + Eco.fmt(P.coins), '#ffe070');
+  var b = best;
+  return b ? '[' + b.mv.rank + '] ' + b.mv.name + (b.isNew ? ' NEW!' : (b.lvUp ? ' Lv UP' : ' 重複')) + (res.results.length > 1 ? ' ほか' + (res.results.length - 1) + '個' : '') : '排出なし';
+};
+
+/* ---------------------------------------------------------------------
+ * Rank: 木 → 石 → 鉄 → 金 → ダイヤ → ムーンオーブ (各 Ⅰ〜Ⅲ)  100pt ごとに1段階
+ * ------------------------------------------------------------------- */
+var RANK_TIERS = [
+  { id: 'wood',    name: '木',           color: '#c8a070' },
+  { id: 'stone',   name: '石',           color: '#b0b0b0' },
+  { id: 'iron',    name: '鉄',           color: '#d8dce8' },
+  { id: 'gold',    name: '金',           color: '#ffd040' },
+  { id: 'diamond', name: 'ダイヤ',       color: '#60e8ff' },
+  { id: 'moon',    name: 'ムーンオーブ', color: '#d8a0ff' }
+];
+var RANK_ROMAN = ['Ⅰ', 'Ⅱ', 'Ⅲ'];
+var RANK_STEP = 100;
+
+var Rank = {};
+Rank.MAX_IDX = RANK_TIERS.length * 3 - 1;
+Rank.idx = function (pts) { return U.clamp(Math.floor(Math.max(0, pts) / RANK_STEP), 0, Rank.MAX_IDX); };
+Rank.tier = function (pts) { return RANK_TIERS[Math.floor(Rank.idx(pts) / 3)]; };
+Rank.name = function (pts) { return Rank.tier(pts).name + RANK_ROMAN[Rank.idx(pts) % 3]; };
+Rank.label = function (pts) {
+  var i = Rank.idx(pts);
+  if (i >= Rank.MAX_IDX) return Rank.name(pts) + ' (' + Math.round(pts) + 'pt MAX)';
+  return Rank.name(pts) + ' (' + (Math.round(pts) - i * RANK_STEP) + '/' + RANK_STEP + ')';
+};
+Rank.color = function (pts) { return Rank.tier(pts).color; };
+
+/* 勝敗の結果を適用。戻り値: { pts, coin, before, after } */
+Rank.apply = function (P, outcome, oppPts) {
+  var C = CFG.MODE, base = outcome === 'win' ? C.RANKED_WIN : (outcome === 'lose' ? C.RANKED_LOSE : C.RANKED_DRAW);
+  var diff = U.clamp(Rank.idx(oppPts || 0) - Rank.idx(P.pts), -4, 4);        // 格上に勝つと多め/格下に負けると痛い
+  var dp = base.pts;
+  if (outcome === 'win') dp += diff * 3;
+  else if (outcome === 'lose') dp -= diff * 2;
+  var before = P.pts;
+  P.pts = Math.max(0, P.pts + dp);
+  if (outcome === 'win') P.wins++; else if (outcome === 'lose') P.losses++;
+  Eco.add(P, base.coin);
+  return { pts: P.pts - before, coin: base.coin, before: before, after: P.pts };
+};
+
+/* ---------------------------------------------------------------------
+ * Store: 永続保存
+ *   保存対象: コイン / 所持技 / 技レベル / タイプ / ステータス配分 / 技の編成 / ランク / 戦績
+ *   書き込み先(上から順に試し、使えたものを全て更新。読み込みは最初に見つかったもの):
+ *     1. Bloxd のプレイヤー永続データAPI(名前が不確かなため CFG.SAVE.NATIVE_* の候補を試す)
+ *     2. インベントリの非表示スロットのセーブアイテム(入室時に全アイテムを消す前に読む)
+ *     3. サーバーメモリ(同じサーバー稼働中の再入室用)
+ *   !save でセーブコードを表示 / !load <コード> で復元(どのAPIも使えない環境の保険)
+ *   ※ 技IDは Moves.list の並び順(インデックス)で保存する。新しい技は必ず末尾(SSの手前でも可だが既存順を崩さない)に追加すること。
+ * ------------------------------------------------------------------- */
+var Store = { mem: {}, last: {} };
+
+Store.key = function (id) { return A.dbId(id) || ('n:' + A.name(id)); };
+
+Store.encode = function (P) {
+  var idx = {}, i;
+  Moves.list.forEach(function (m, k) { idx[m.id] = k; });
+  var owned = P.moves.filter(function (m) { return idx[m] !== undefined; }).map(function (m) {
+    var lv = Moves.lvOf(P, m);
+    return idx[m].toString(36) + (lv > 1 ? '.' + lv : '');
+  }).join(',');
+  var slots = P.slots.map(function (m) { return m && idx[m] !== undefined ? idx[m].toString(36) : ''; }).join(',');
+  var o = {
+    v: 1, c: Math.round(P.coins), t: TYPE_IDS.indexOf(P.type),
+    s: STAT_KEYS.map(function (k) { return P.stats[k]; }),
+    m: owned, q: slots, r: Math.round(P.pts), w: [P.wins, P.losses, P.kills, P.cpuWins, P.pulls]
+  };
+  return JSON.stringify(o);
+};
+
+/* 文字列 → P に反映。壊れた/改ざんされた値は安全な値に丸める。成功で true */
+Store.decode = function (P, str) {
+  var o;
+  try { o = JSON.parse(str); } catch (e) { return false; }
+  if (!o || o.v !== 1) return false;
+  var i;
+  if (typeof o.c === 'number' && o.c >= 0 && o.c < 1e9) P.coins = Math.floor(o.c);
+  if (typeof o.t === 'number' && TYPE_IDS[o.t]) P.type = TYPE_IDS[o.t];
+  if (o.s && o.s.length === STAT_KEYS.length) {
+    var st = {}, sum = 0, okS = true;
+    for (i = 0; i < STAT_KEYS.length; i++) {
+      var v = Math.floor(o.s[i]);
+      if (!(v >= 0 && v <= CFG.STAT_MAX)) okS = false;
+      st[STAT_KEYS[i]] = v; sum += v;
+    }
+    if (okS && sum <= CFG.STAT_TOTAL) P.stats = st;
+  }
+  if (typeof o.m === 'string') {
+    var owned = [], lv = {}, parts = o.m.split(',');
+    for (i = 0; i < parts.length; i++) {
+      var pp = parts[i].split('.'), mv = Moves.list[parseInt(pp[0], 36)];
+      if (!mv || owned.indexOf(mv.id) >= 0) continue;
+      owned.push(mv.id);
+      var l = pp[1] ? parseInt(pp[1], 10) : 1;
+      l = U.clamp(isNaN(l) ? 1 : l, 1, CFG.ECON.MAX_LV);
+      if (l > 1) lv[mv.id] = l;
+    }
+    if (owned.length) { P.moves = owned; P.lv = lv; }
+  }
+  if (typeof o.q === 'string') {
+    var sl = o.q.split(','), slots = [];
+    for (i = 0; i < CFG.SKILL_SLOTS; i++) {
+      var mm = sl[i] ? Moves.list[parseInt(sl[i], 36)] : null;
+      slots.push(mm && P.moves.indexOf(mm.id) >= 0 ? mm.id : null);
+    }
+    P.slots = slots;
+    if (!slots.some(function (x) { return !!x; })) Loadout.setDefault(P);
+  }
+  if (typeof o.r === 'number' && o.r >= 0 && o.r < 1e6) P.pts = Math.floor(o.r);
+  if (o.w && o.w.length >= 5) {
+    P.wins = Math.max(0, o.w[0] | 0); P.losses = Math.max(0, o.w[1] | 0); P.kills = Math.max(0, o.w[2] | 0);
+    P.cpuWins = Math.max(0, o.w[3] | 0); P.pulls = Math.max(0, o.w[4] | 0);
+  }
+  return true;
+};
+
+Store.PREFIX = 'SAVE1:';
+
+Store._nativeRead = function (id) {
+  var names = CFG.SAVE.NATIVE_GET;
+  for (var i = 0; i < names.length; i++) {
+    if (!A.has(names[i])) continue;
+    try {
+      var v = api[names[i]](id);
+      if (v && typeof v === 'object') v = v.save || v.data || null;
+      if (typeof v === 'string' && v.indexOf('{') === 0) return v;
+    } catch (e) { Dbg.fail(names[i]); }
+  }
+  return null;
+};
+
+Store._nativeWrite = function (id, str) {
+  var names = CFG.SAVE.NATIVE_SET;
+  for (var i = 0; i < names.length; i++) {
+    if (!A.has(names[i])) continue;
+    try { api[names[i]](id, str); return true; } catch (e) { Dbg.fail(names[i]); }
+  }
+  return false;
+};
+
+Store._stashRead = function (id) {
+  var it = A.getItemSlot(id, CFG.SAVE.SLOT);
+  if (!it) return null;
+  var at = it.attributes || it;
+  var d = at && (at.customDescription || at.description);
+  if (typeof d === 'string' && d.indexOf(Store.PREFIX) === 0) return d.slice(Store.PREFIX.length);
+  return null;
+};
+
+Store._stashWrite = function (id, str) {
+  return !!A.setItemAny(id, CFG.SAVE.SLOT, CFG.SAVE.ITEM, 1,
+    { customDisplayName: 'セーブデータ(動かさないで)', customDescription: Store.PREFIX + str });
+};
+
+/* 読み込み: P に反映して true / 保存データ無しなら false */
+Store.load = function (P) {
+  var id = P.id, str = Store._nativeRead(id) || Store._stashRead(id) || Store.mem[Store.key(id)] || null;
+  if (!str) return false;
+  var ok = Store.decode(P, str);
+  Store.last[id] = ok ? str : null;
+  return ok;
+};
+
+Store.touch = function (P) { P.dirty = true; };
+
+Store.save = function (P, force) {
+  var str = Store.encode(P), id = P.id;
+  P.savedAt = U.now();
+  if (!force && Store.last[id] === str) { P.dirty = false; return; }
+  Store.last[id] = str;
+  Store.mem[Store.key(id)] = str;
+  Store._nativeWrite(id, str);
+  Store._stashWrite(id, str);
+  P.dirty = false;
+};
+
+/* tick から呼ぶ: 変更があれば間隔を空けて保存 */
+Store.pump = function () {
+  var t = U.now();
+  for (var id in Players) {
+    var P = Players[id];
+    if (P.dirty && t - (P.savedAt || 0) >= 3000) Store.save(P);
+    else if (t - (P.savedAt || 0) >= CFG.SAVE.AUTOSAVE_MS) Store.save(P);
+  }
+};
+
+Store.saveAll = function () { for (var id in Players) Store.save(Players[id], true); };
+
+// ======================== 07_modes.js ========================
+/* =====================================================================
+ * 特殊・魔法PvP  07_modes.js
+ *   3つのバトルモード
+ *     ranked : ランクマッチ(1vs1)  参加→マッチング→カウントダウン→勝敗でポイント&コイン
+ *     brawl  : 大乱闘(全員参加のフリーアリーナ)  キルでコイン(連続キルボーナス)
+ *     cpu    : CPU戦(ソロ可)  タイプ持ちCPU(ザコ/強敵/ボス)を倒してコイン + 試し撃ち用ダミー
+ *   P.mode = 'lobby' | 'ranked' | 'brawl' | 'cpu'
+ *   PvPダメージが通るのは「大乱闘の参加者同士」と「ランクマッチの対戦相手同士(開始後)」だけ。
+ * ===================================================================== */
+
+var Mode = { queue: [], matches: [], tickN: 0 };
+
+Mode.NAMES = { lobby: 'ロビー', ranked: 'ランクマッチ', brawl: '大乱闘', cpu: 'CPU戦' };
+
+/* ---------------------------------------------------------------------
+ * 判定
+ * ------------------------------------------------------------------- */
+Mode.pvpOk = function (a, b) {
+  var Pa = Players[a], Pb = Players[b];
+  if (!Pa || !Pb) return false;
+  if (Pa.mode === 'brawl' && Pb.mode === 'brawl') return true;
+  if (Pa.mode === 'ranked' && Pb.mode === 'ranked' && Pa.match && Pa.match === Pb.match && Pa.match.state === 'fight') return true;
+  return false;
+};
+
+/* 照準/範囲の対象に入れてよいか(t は Eng.snap の要素) */
+Mode.targetOk = function (src, t) {
+  var S = Players[src];
+  if (!S) return true;                       // 発信元がモブ
+  if (t.isP) return Mode.pvpOk(src, t.id);
+  return S.mode !== 'lobby';
+};
+
+/* ---------------------------------------------------------------------
+ * 位置
+ * ------------------------------------------------------------------- */
+Mode.spot = function (mode) {
+  var C = CFG.MODE.BRAWL, a;
+  if (mode === 'brawl') {
+    a = U.rand(0, Math.PI * 2);
+    var rr = U.rand(4, C.r - 5);
+    return [C.x + 0.5 + Math.cos(a) * rr, C.y + 1, C.z + 0.5 + Math.sin(a) * rr];
+  }
+  return [CFG.ARENA.x + 0.5, CFG.ARENA.y + 1, CFG.ARENA.z + 0.5];
+};
+
+Mode.protect = function (id, ms) {
+  Status.get(id).invuln = U.now() + ms;
+};
+
+Mode.fresh = function (P) {
+  Game.resetStatus(P.id);
+  P.cd = {};
+  A.healFull(P.id);
+  Eng.applyEffects(P.id);
+  UI.render(P);
+};
+
+/* ---------------------------------------------------------------------
+ * モード切替(離脱処理を一箇所に集約)
+ * ------------------------------------------------------------------- */
+Mode.leave = function (P) {
+  var qi = Mode.queue.indexOf(P.id);
+  if (qi >= 0) Mode.queue.splice(qi, 1);
+  P.queued = false;
+  if (P.match && P.match.state !== 'done') Mode.endMatch(P.match, P.match.a === P.id ? P.match.b : P.match.a, false, true);
+  P.match = null;
+  Mode.dropCpu(P);
+  P.streak = 0;
+};
+
+/* mode を変更(ロビー以外へ移る時は呼び出し側が移動する) */
+Mode.set = function (P, mode) {
+  if (P.mode !== mode || mode === 'lobby') Mode.leave(P);
+  P.mode = mode;
+  P.lockUntil = 0;
+  UI.render(P);
+  UI.shopBuild(P, CFG.SHOP.CAT.battle);
+};
+
+Mode.requireLobby = function (P) {
+  if (P.mode !== 'lobby' || P.queued) {
+    A.fly(P.id, 'まずロビーへ戻ってください (!lobby)', '#ff9a9a', 1200);
+    return false;
+  }
+  return true;
+};
+
+/* ---------------------------------------------------------------------
+ * 大乱闘
+ * ------------------------------------------------------------------- */
+Mode.joinBrawl = function (P) {
+  if (P.mode === 'brawl') { A.fly(P.id, 'すでに大乱闘に参加中', '#aaaaaa', 800); return false; }
+  if (P.mode !== 'lobby' || P.queued) Game.toLobby(P.id);
+  Mode.set(P, 'brawl');
+  A.setPos(P.id, Mode.spot('brawl'));
+  A.stop(P.id);
+  Mode.fresh(P);
+  Mode.protect(P.id, 3000);
+  A.fly(P.id, '大乱闘！ キル1つにつき コイン獲得', '#ff9a60', 1400);
+  A.msg(P.id, '[大乱闘] 全員が敵。倒すとコイン(連続キルでボーナス)。倒されるとロビーへ戻る', '#ffcc88');
+  return true;
+};
+
+/* ---------------------------------------------------------------------
+ * CPU戦
+ * ------------------------------------------------------------------- */
+Mode.dropCpu = function (P) {
+  if (P.cpuMob) { Mobs.drop(P.cpuMob); P.cpuMob = null; }
+};
+
+/* tier: easy|mid|boss  typeId: タイプID or 'random' */
+Mode.startCpu = function (P, tierKey, typeId) {
+  var T = CFG.MODE.CPU_TIERS[tierKey];
+  if (!T) return false;
+  if (P.queued || P.mode === 'ranked') { A.fly(P.id, 'ランクマッチ中/待機中は挑戦できません', '#ff9a9a', 1200); return false; }
+  if (!TYPE_BY_ID[typeId]) typeId = U.pick(TYPE_IDS);
+  if (P.mode !== 'cpu') { Mode.leave(P); Game.toArena(P.id); }
+  Mode.dropCpu(P);
+  var Ar = CFG.ARENA, a = U.rand(0, Math.PI * 2);
+  var pos = [Ar.x + 0.5 + Math.cos(a) * 6, Ar.y + 1, Ar.z + 0.5 + Math.sin(a) * 6];
+  var stats = { hp: 100, atk: T.atk, spa: T.atk, mag: T.atk, def: T.def, spd: 100 };
+  var tn = TYPE_BY_ID[typeId];
+  var m = Mobs.spawn({ kind: tierKey === 'boss' ? 'boss' : 'cpu', type: typeId, pos: pos, hp: T.hp, stats: stats, reward: T.reward,
+                       owner: P.id, tier: tierKey, once: true, label: (tierKey === 'boss' ? '【BOSS】' : 'CPU') + tn.name + ' ' + T.name });
+  if (!m.id) { A.fly(P.id, 'CPUを出現できませんでした(もう一度)', '#ff9a9a', 1200); Mobs.drop(m); return false; }
+  P.cpuMob = m;
+  Mode.fresh(P);
+  A.setPos(P.id, [Ar.x - 6 + 0.5, Ar.y + 1, Ar.z + 0.5]);
+  Mode.protect(P.id, 1500);
+  A.fly(P.id, 'CPU戦: ' + m.label + ' (' + tn.name + 'タイプ)', tn.color, 1500);
+  A.msg(P.id, '[CPU戦] ' + m.label + '  HP' + T.hp + ' / 撃破で +' + T.reward + 'コイン。タイプ相性を狙おう（' + tn.name + 'は ' +
+    TYPES.filter(function (x) { return Chart.mult(x.id, typeId) > 1; }).map(function (x) { return x.name; }).join('・') + ' が弱点）', tn.color);
+  return true;
+};
+
+Mode.onMobDie = function (m, src) {
+  var P = src ? Players[src] : null;
+  if (!P) { if (m.owner && Players[m.owner]) Players[m.owner].cpuMob = null; return; }
+  var owner = m.owner ? Players[m.owner] : null;
+  if (owner && owner.cpuMob === m) owner.cpuMob = null;
+  if (m.reward > 0) {
+    Eco.add(P, m.reward);
+    P.cpuWins++;
+    A.msg(P.id, '[CPU戦] ' + m.label + ' を撃破！ +' + m.reward + 'コイン (所持 ' + Eco.fmt(P.coins) + ')', '#ffe070');
+    A.fly(P.id, '+' + m.reward + ' コイン', '#ffe070', 1200);
+    A.msg(P.id, 'もう一度挑戦: Bキー → バトル → CPU戦 / !cpu', '#cfe8ff');
+  }
+};
+
+/* ---------------------------------------------------------------------
+ * ランクマッチ(1vs1)
+ * ------------------------------------------------------------------- */
+Mode.enterQueue = function (P) {
+  if (P.queued) { A.fly(P.id, 'すでにマッチング待機中', '#aaaaaa', 800); return false; }
+  if (P.mode !== 'lobby') Game.toLobby(P.id);
+  P.queued = true;
+  P.queuedAt = U.now();
+  Mode.queue.push(P.id);
+  A.fly(P.id, 'ランクマッチ: 対戦相手を探しています…', '#9fd0ff', 1400);
+  A.msg(P.id, '[ランクマッチ] 待機中(' + Rank.label(P.pts) + ')。ロビーで待てます。一人なら CPU戦 で練習/コイン稼ぎ！ 取り消し: !cancel', '#9fd0ff');
+  return true;
+};
+
+Mode.cancelQueue = function (P) {
+  if (!P.queued) return false;
+  var qi = Mode.queue.indexOf(P.id);
+  if (qi >= 0) Mode.queue.splice(qi, 1);
+  P.queued = false;
+  A.fly(P.id, 'マッチングを取り消した', '#aaaaaa', 800);
+  return true;
+};
+
+Mode.makeMatch = function (a, b) {
+  var R = CFG.MODE.RANKED, t = U.now();
+  var m = { a: a, b: b, state: 'count', t0: t, until: t + CFG.MODE.RANKED_COUNTDOWN_MS, end: 0, shown: -1 };
+  Mode.matches.push(m);
+  [a, b].forEach(function (id, k) {
+    var P = Players[id], Q = Players[k === 0 ? b : a];
+    P.queued = false;
+    var qi = Mode.queue.indexOf(id);
+    if (qi >= 0) Mode.queue.splice(qi, 1);
+    Mode.dropCpu(P);
+    P.mode = 'ranked';
+    P.match = m;
+    P.lockUntil = m.until;
+    Mode.fresh(P);
+    A.setPos(id, [R.x + 0.5 + (k === 0 ? -8 : 8), R.y + 1, R.z + 0.5]);
+    A.stop(id);
+    Mode.protect(id, CFG.MODE.RANKED_COUNTDOWN_MS + 500);
+    A.msg(id, '[ランクマッチ] 対戦相手: ' + A.name(Q.id) + ' (' + Rank.name(Q.pts) + ')  ／ 制限時間 ' + (CFG.MODE.RANKED_MAX_MS / 1000) + '秒(時間切れはHP割合で判定)', Rank.color(Q.pts));
+  });
+};
+
+Mode.endMatch = function (m, winnerId, draw, forfeit) {
+  if (m.state === 'done') return;
+  m.state = 'done';
+  m.end = U.now() + 3500;
+  var ids = [m.a, m.b];
+  ids.forEach(function (id) {
+    var P = Players[id];
+    if (!P) return;
+    var opp = Players[id === m.a ? m.b : m.a];
+    var outcome = draw ? 'draw' : (id === winnerId ? 'win' : 'lose');
+    var r = Rank.apply(P, outcome, opp ? opp.pts : P.pts);
+    var before = Rank.name(r.before), after = Rank.name(r.after);
+    var head = outcome === 'win' ? '勝利！' : (outcome === 'lose' ? '敗北…' : '引き分け');
+    A.fly(id, head + ' ' + (r.pts >= 0 ? '+' : '') + r.pts + 'pt  +' + r.coin + 'コイン', outcome === 'win' ? '#ffe070' : '#aaaaaa', 2200);
+    A.msg(id, '[ランクマッチ] ' + head + (forfeit ? '(相手の離脱)' : '') + '  ' + (r.pts >= 0 ? '+' : '') + r.pts + 'pt / +' + r.coin + 'コイン  → ' + Rank.label(P.pts), Rank.color(P.pts));
+    if (before !== after) {
+      var up = r.after > r.before;
+      A.broadcast('★ ' + A.name(id) + ' が ' + (up ? '昇格！ ' : '降格… ') + before + ' → ' + after, up ? Rank.color(P.pts) : '#aaaaaa');
+    }
+    P.lockUntil = 0;
+    Store.touch(P);
+  });
+};
+
+Mode.updateMatches = function () {
+  var t = U.now(), i;
+  for (i = Mode.matches.length - 1; i >= 0; i--) {
+    var m = Mode.matches[i], Pa = Players[m.a], Pb = Players[m.b];
+    if (m.state === 'done') {
+      if (t >= m.end) {
+        [m.a, m.b].forEach(function (id) {
+          var P = Players[id];
+          if (P && P.match === m) { P.match = null; if (P.mode === 'ranked') Game.toLobby(id); }
+        });
+        Mode.matches.splice(i, 1);
+      }
+      continue;
+    }
+    if (!Pa || !Pb || Pa.mode !== 'ranked' || Pb.mode !== 'ranked') {          // どちらかが離脱/移動
+      Mode.endMatch(m, Pa && Pa.mode === 'ranked' ? m.a : m.b, false, true);
+      continue;
+    }
+    if (m.state === 'count') {
+      var left = Math.ceil((m.until - t) / 1000);
+      if (left !== m.shown) {
+        m.shown = left;
+        if (left > 0) { A.fly(m.a, String(left), '#ffe070', 600); A.fly(m.b, String(left), '#ffe070', 600); }
+      }
+      if (t >= m.until) {
+        m.state = 'fight';
+        m.fightAt = t;
+        A.fly(m.a, 'FIGHT!', '#ff7070', 900); A.fly(m.b, 'FIGHT!', '#ff7070', 900);
+      }
+      continue;
+    }
+    var la = Ent.alive(m.a), lb = Ent.alive(m.b);
+    if (!la || !lb) {
+      if (!la && !lb) Mode.endMatch(m, null, true);
+      else Mode.endMatch(m, la ? m.a : m.b, false);
+    } else if (t - m.fightAt >= CFG.MODE.RANKED_MAX_MS) {
+      var ha = Ent.hpRatio(m.a), hb = Ent.hpRatio(m.b);
+      if (Math.abs(ha - hb) < 0.02) Mode.endMatch(m, null, true);
+      else Mode.endMatch(m, ha > hb ? m.a : m.b, false);
+    }
+  }
+};
+
+/* 待機列のマッチング: ランクが近い順に2人ずつ */
+Mode.matchmake = function () {
+  var q = Mode.queue.filter(function (id) { return Players[id] && Players[id].queued; });
+  if (q.length < 2) return;
+  q.sort(function (x, y) { return Players[x].pts - Players[y].pts; });
+  var i = 0;
+  while (i + 1 < q.length) { Mode.makeMatch(q[i], q[i + 1]); i += 2; }
+};
+
+/* ---------------------------------------------------------------------
+ * キー入力: キル/撃破
+ * ------------------------------------------------------------------- */
+Mode.onKill = function (src, id) {
+  var S = Players[src], V_ = Players[id];
+  if (V_) V_.streak = 0;
+  if (!S || !V_) return;
+  if (S.mode === 'brawl' && V_.mode === 'brawl') {
+    S.streak = (S.streak || 0) + 1;
+    S.kills++;
+    var bonus = Math.min(6, S.streak - 1) * CFG.MODE.BRAWL_STREAK_BONUS;
+    var coin = CFG.MODE.BRAWL_KILL_COIN + bonus;
+    Eco.add(S, coin);
+    A.fly(src, 'KILL +' + coin + 'コイン' + (S.streak > 1 ? '  ' + S.streak + '連続！' : ''), '#ffe070', 1200);
+    A.msg(src, '[大乱闘] ' + A.name(id) + ' を撃破 +' + coin + 'コイン (所持 ' + Eco.fmt(S.coins) + ')', '#ffe070');
+  }
+};
+
+/* ---------------------------------------------------------------------
+ * 毎tick(6tickごと)
+ * ------------------------------------------------------------------- */
+Mode.update = function () {
+  Mode.tickN++;
+  if (Mode.tickN % 6 !== 0) return;
+  safe(Mode.matchmake, null, 'matchmake');
+  safe(Mode.updateMatches, null, 'matches');
+  /* 持ち主が居なくなった/モードを抜けたCPUを片付ける */
+  for (var i = Mobs.list.length - 1; i >= 0; i--) {
+    var m = Mobs.list[i];
+    if (m.once && (!m.owner || !Players[m.owner] || Players[m.owner].mode !== 'cpu' || Players[m.owner].cpuMob !== m)) Mobs.drop(m);
+  }
+};
+
+// ======================== 08_ui.js ========================
 /* =====================================================================
  * 特殊・魔法PvP  06_ui.js
  *   メニューUI: ステータス振り / 技編成 / タイプ選択 / チャットコマンド
@@ -2271,10 +3108,10 @@ UI.clear = function (P, from, to) {
 UI.drawMove = function (P, slot) {
   var mid = P.slots[slot], t = U.now();
   if (!mid) { A.clearSlot(P.id, slot); P.shown[slot] = null; return; }
-  var mv = Moves.byId[mid];
+  var mv0 = Moves.byId[mid], lv = Moves.lvOf(P, mid), mv = Moves.at(mv0, lv);
   var rem = Math.ceil(((P.cd[mid] || 0) - t) / 1000);
   var amt = rem > 0 ? Math.min(rem, 64) : 1;
-  var name = (slot + 1) + ':' + mv.name + ' [' + mv.rank + ']' + (rem > 0 ? ' CT' + rem : '');
+  var name = (slot + 1) + ':' + mv.name + ' [' + mv.rank + '] Lv' + lv + (rem > 0 ? ' CT' + rem : '');
   var desc = moveLine(mv) + ' | ' + mv.desc + ' | 右クリックで発動';
   UI.put(P, slot, UI.moveItemList(mv), amt, name, desc);
 };
@@ -2301,15 +3138,21 @@ UI.setMode = function (P, mode, silent) {
 };
 
 UI.renderBattle = function (P) {
-  var s;
+  var s, T = TYPE_BY_ID[P.type], lobby = P.mode === 'lobby';
   for (s = 0; s < CFG.SKILL_SLOTS; s++) UI.drawMove(P, s);
-  var T = TYPE_BY_ID[P.type];
-  UI.put(P, 5, CFG.ITEM.info, 1, '状態: ' + T.name + 'タイプ', 'パッシブ【' + T.passive.name + '】' + T.passive.desc + ' | 右クリックで詳細をチャットに表示');
-  UI.put(P, 6, CFG.ITEM.warp, 1, '移動: ロビー⇄アリーナ', '右クリックで今と反対側へ転送');
-  if (CFG.TEST_MODE) UI.put(P, 7, CFG.ITEM.ui, 1, '[テスト] CTを全てリセット', '右クリックで全技のクールタイムを0に');
-  else A.clearSlot(P.id, 7);
-  UI.put(P, CFG.MENU_SLOT, CFG.ITEM.menu, 1, 'メニュー (Bキー / 右クリック)', 'ステータス配分 / 技の編成 / タイプ選択');
-  A.clearSlot(P.id, 9);
+  UI.put(P, 5, CFG.ITEM.info, 1, T.name + ' | ' + Eco.fmt(P.coins) + 'コイン | ' + Rank.name(P.pts),
+    'モード: ' + Mode.NAMES[P.mode] + ' | パッシブ【' + T.passive.name + '】' + T.passive.desc + ' | 右クリックで詳細をチャットに表示');
+  if (lobby) {
+    UI.put(P, 6, CFG.ITEM.warp, 1, 'CPU戦(ザコ) すぐ開始', '右クリックで1人でも遊べるCPU戦へ。種類はBキー→バトルで選べる');
+    UI.put(P, 7, CFG.ITEM.warp, 1, '大乱闘に参加', '全員が敵のフリーアリーナ。キルでコイン');
+    UI.put(P, 9, CFG.ITEM.warp, 1, P.queued ? 'ランクマッチ待機中…(右クリックで取消)' : 'ランクマッチに参加', '1vs1 / 現在 ' + Rank.label(P.pts));
+  } else {
+    UI.put(P, 6, CFG.ITEM.warp, 1, P.mode === 'ranked' ? '降参してロビーへ(2回押す)' : 'ロビーへ戻る', '右クリックでロビーへ');
+    if (CFG.TEST_MODE) UI.put(P, 7, CFG.ITEM.ui, 1, '[テスト] CTを全てリセット', '右クリックで全技のクールタイムを0に');
+    else A.clearSlot(P.id, 7);
+    A.clearSlot(P.id, 9);
+  }
+  UI.put(P, CFG.MENU_SLOT, CFG.ITEM.menu, 1, 'メニュー (Bキー / 右クリック)', 'バトル / ガチャ / 技強化 / 編成 / ステータス / タイプ');
 };
 
 UI.renderMain = function (P) {
@@ -2317,7 +3160,7 @@ UI.renderMain = function (P) {
   UI.put(P, 0, CFG.ITEM.ui, 1, '技の編成', '所持技から5枠に自由にセット');
   UI.put(P, 1, CFG.ITEM.ui, 1, 'ステータス振り (合計' + CFG.STAT_TOTAL + 'pt)', '6ステータスを自由に配分');
   UI.put(P, 2, CFG.ITEM.ui, 1, 'タイプ選択 (現在:' + TYPE_BY_ID[P.type].name + ')', 'ロビー(安全地帯)でのみ変更可');
-  UI.put(P, 3, CFG.ITEM.info, 1, '所持技の一覧をチャットに出す', '!moves でも可');
+  UI.put(P, 3, CFG.ITEM.info, 1, '所持技の一覧をチャットに出す', '!moves でも可。ガチャ/強化/バトルは Bキー か !gacha !up !battle');
   UI.put(P, 4, CFG.ITEM.info, 1, 'ヘルプ', '!help でも可');
   UI.put(P, 5, CFG.ITEM.warp, 1, 'ロビーへ移動', '安全地帯');
   UI.put(P, 6, CFG.ITEM.warp, 1, 'アリーナへ移動', '試し撃ち用ダミー/CPUモブあり');
@@ -2416,7 +3259,7 @@ Loadout.equip = function (P, slot, moveId) {
 };
 
 Loadout.setDefault = function (P) {
-  var d = Moves.defaultLoadout(P.type);
+  var d = Moves.defaultLoadout(P.type, P.moves);
   for (var i = 0; i < CFG.SKILL_SLOTS; i++) P.slots[i] = d[i] || null;
 };
 
@@ -2432,7 +3275,22 @@ UI.click = function (id, slot) {
     if (slot >= 0 && slot < CFG.SKILL_SLOTS) { Eng.cast(id, slot); return; }
     if (slot === CFG.MENU_SLOT) { UI.openMenu(id); return; }
     if (slot === 5) { UI.printStatus(id); return; }
-    if (slot === 6) { Game.toggleZone(id); return; }
+    if (P.mode === 'lobby') {
+      if (slot === 6) Mode.startCpu(P, 'easy', 'random');
+      else if (slot === 7) Mode.joinBrawl(P);
+      else if (slot === 9) { if (P.queued) { Mode.cancelQueue(P); UI.render(P); } else Mode.enterQueue(P); UI.render(P); }
+      return;
+    }
+    if (slot === 6) {
+      var t0 = U.now();
+      if (P.mode === 'ranked' && P.match && P.match.state !== 'done' && !(P.leaveAt > t0)) {
+        P.leaveAt = t0 + 3000;
+        A.fly(id, 'ランクマッチ中！ もう一度押すと降参(敗北)', '#ff9a9a', 1500);
+        return;
+      }
+      Game.toLobby(id);
+      return;
+    }
     if (slot === 7 && CFG.TEST_MODE) { P.cd = {}; UI.render(P); A.fly(id, 'CTをリセット', '#9fd0ff'); return; }
     return;
   }
@@ -2506,13 +3364,15 @@ UI.setType = function (P, typeId) {
 UI.printHelp = function (id) {
   var lines = [
     '== 特殊・魔法PvP ヘルプ ==',
-    '1〜5番=技(選んで右クリックで発動)。★Bキー(ショップ画面)でステータス配分・技の編成・タイプ変更。',
+    '1〜5番=技(選んで右クリックで発動)。★Bキー(ショップ画面)= バトル / ガチャ / 技強化 / 編成 / ステータス / タイプ。',
+    'バトル: ランクマッチ(1vs1・ランク制) / 大乱闘(キルでコイン) / CPU戦(ソロOK)。コインはバトルで稼いで ガチャ・技強化 に使う。',
+    '!battle !ranked !brawl !cpu [easy|mid|boss] [タイプ] !cancel / !gacha <move|magic|mix> [10] / !up <枠1-5> / !coin / !rank / !save',
     '!menu = Bキーと同じ画面 / !hotbar = ホットバー型メニュー(予備)' + (CFG.MENU_LOBBY_ONLY ? ' / 変更はロビーで' : ''),
     '!status 状態  !stat <hp|atk|spa|mag|def|spd> <値>  !preset <balance|phys|spec|magic|tank|speed>',
     '!type <タイプ名>  !moves [タイプ/種別]  !equip <枠1-5> <技ID>  !lobby  !arena',
     '合計' + CFG.STAT_TOTAL + 'ptを6ステータスに自由配分。タイプ一致の技は威力1.5倍、相性は抜群2倍/半減0.5倍(無効なし)。'
   ];
-  if (CFG.TEST_MODE) lines.push('テスト: !cd (CT全リセット)  !dummies  !mesh (メッシュ状況)  !debug  !clear');
+  if (CFG.TEST_MODE) lines.push('テスト: !cd (CT全リセット)  !dummies  !mesh  !debug  !clear  !give <コイン>  !load <セーブコード>');
   for (var i = 0; i < lines.length; i++) A.msg(id, lines[i], '#cfe8ff');
 };
 
@@ -2522,10 +3382,18 @@ UI.printStatus = function (id) {
   var T = TYPE_BY_ID[P.type];
   A.msg(id, '== ステータス ==  タイプ: ' + T.name + ' / パッシブ「' + T.passive.name + '」' + T.passive.desc, T.color);
   A.msg(id, STAT_KEYS.map(function (k) { return STAT_LABEL[k] + ' ' + P.stats[k]; }).join(' / ') + '  (プール ' + StatUtil.pool(P.stats) + ')', '#ffffff');
+  A.msg(id, 'コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / ' + P.wins + '勝' + P.losses + '敗 / キル' + P.kills + ' / CPU撃破' + P.cpuWins + ' / 所持技' + P.moves.length + ' / ガチャ' + P.pulls + '回', Rank.color(P.pts));
   for (var i = 0; i < CFG.SKILL_SLOTS; i++) {
-    var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
-    A.msg(id, '枠' + (i + 1) + ': ' + (mv ? moveLine(mv) : '(空)'), mv ? TYPE_BY_ID[mv.type].color : '#888888');
+    var mv = P.slots[i] ? Moves.at(Moves.byId[P.slots[i]], Lv.get(P, P.slots[i])) : null;
+    A.msg(id, '枠' + (i + 1) + ': ' + (mv ? 'Lv' + Lv.get(P, mv.id) + ' ' + moveLine(mv) : '(空)'), mv ? TYPE_BY_ID[mv.type].color : '#888888');
   }
+};
+
+UI.printSave = function (id) {
+  var P = Players[id];
+  if (!P) return;
+  Store.save(P, true);
+  A.msg(id, 'セーブコード(コイン/所持技/技Lv/タイプ/配分/ランク): ' + Store.encode(P), '#cfe8ff');
 };
 
 UI.printMoves = function (id, filter) {
@@ -2597,8 +3465,47 @@ UI.chat = function (id, text) {
     else if (!Loadout.equip(P, sl, args[1])) A.msg(id, '技IDが不明/未所持: ' + args[1], '#ff9a9a');
     else { A.msg(id, '枠' + (sl + 1) + ' に ' + Moves.byId[args[1]].name, '#ffffff'); UI.render(P); }
   }
-  else if (cmd === 'lobby') Game.toLobby(id);
-  else if (cmd === 'arena') Game.toArena(id);
+  else if (cmd === 'lobby') {
+    if (P.mode === 'ranked' && P.match && P.match.state !== 'done' && !(P.leaveAt > U.now())) { P.leaveAt = U.now() + 3000; A.msg(id, 'ランクマッチ中です。もう一度 !lobby で降参(敗北)', '#ff9a9a'); }
+    else Game.toLobby(id);
+  }
+  else if (cmd === 'arena' || cmd === 'practice') { Mode.leave(P); Game.toArena(id); }
+  else if (cmd === 'battle') {
+    A.msg(id, '== バトルモード ==  !ranked ランクマッチ(1vs1)  /  !brawl 大乱闘  /  !cpu [easy|mid|boss] [タイプ] CPU戦(ソロOK)  /  !arena 練習場', '#ffe070');
+  }
+  else if (cmd === 'ranked') { if (!Mode.enterQueue(P)) { /* メッセージ済み */ } UI.render(P); }
+  else if (cmd === 'cancel') { if (!Mode.cancelQueue(P)) A.msg(id, '待機していません', '#aaaaaa'); UI.render(P); }
+  else if (cmd === 'brawl') Mode.joinBrawl(P);
+  else if (cmd === 'cpu') {
+    var tk = (args[0] || 'easy').toLowerCase(), tt = (args[1] || 'random').toLowerCase(), tyid = 'random';
+    if (!CFG.MODE.CPU_TIERS[tk]) { A.msg(id, '使い方: !cpu [easy|mid|boss] [タイプ名]  例: !cpu boss ほのお', '#ff9a9a'); }
+    else {
+      TYPES.forEach(function (T) { if (T.id === tt || T.name === args[1]) tyid = T.id; });
+      Mode.startCpu(P, tk, tyid);
+    }
+  }
+  else if (cmd === 'coin' || cmd === 'coins') A.msg(id, 'コイン ' + Eco.fmt(P.coins) + ' / ガチャ: 技' + CFG.ECON.GACHA.move.cost + ' 魔法' + CFG.ECON.GACHA.magic.cost + ' ミックス' + CFG.ECON.GACHA.mix.cost, '#ffe070');
+  else if (cmd === 'rank') A.msg(id, 'ランク ' + Rank.label(P.pts) + ' / ' + P.wins + '勝' + P.losses + '敗', Rank.color(P.pts));
+  else if (cmd === 'gacha') {
+    var gk = (args[0] || '').toLowerCase();
+    if (!CFG.ECON.GACHA[gk]) A.msg(id, '使い方: !gacha <move|magic|mix> [10]   move=技(物理/特殊) magic=魔法 mix=両方', '#ff9a9a');
+    else {
+      var gr = Gacha.pull(P, gk, args[1] === '10' ? 10 : 1);
+      if (!gr.ok) A.msg(id, gr.msg, '#ff9a9a'); else { Gacha.announce(P, gr); UI.render(P); }
+    }
+  }
+  else if (cmd === 'up') {
+    var us = parseInt(args[0], 10) - 1;
+    if (!(us >= 0 && us < CFG.SKILL_SLOTS)) A.msg(id, '使い方: !up <枠1-5>  (編成中の技を強化)', '#ff9a9a');
+    else if (!P.slots[us]) A.msg(id, 'その枠は空です', '#ff9a9a');
+    else { var ur2 = Lv.up(P, P.slots[us]); A.msg(id, ur2.msg, ur2.ok ? '#ffe070' : '#ff9a9a'); UI.render(P); }
+  }
+  else if (cmd === 'save') UI.printSave(id);
+  else if (cmd === 'load' && CFG.TEST_MODE) {
+    if (Store.decode(P, args.join(' '))) { Store.touch(P); UI.render(P); UI.shopBuild(P); A.msg(id, 'セーブコードを読み込んだ', '#ffe070'); }
+    else A.msg(id, 'セーブコードが不正です', '#ff9a9a');
+  }
+  else if (cmd === 'give' && CFG.TEST_MODE) { Eco.add(P, parseInt(args[0], 10) || 1000); UI.render(P); A.msg(id, 'コイン ' + Eco.fmt(P.coins), '#ffe070'); }
   else if (cmd === 'cd' && CFG.TEST_MODE) { P.cd = {}; UI.render(P); A.msg(id, 'CTをリセットした', '#9fd0ff'); }
   else if (cmd === 'dummies' && CFG.TEST_MODE) Game.printDummies(id);
   else if (cmd === 'mesh' && CFG.TEST_MODE) A.msg(id, Mesh.report(), '#cfe8ff');
@@ -2645,14 +3552,38 @@ UI.shopPump = function () {
 UI.moveLabel = function (mv) { return '[' + mv.rank + ']' + mv.name; };
 UI.STEP_OPTS = ['+1', '+5', '+10', '+25', '+50', '-1', '-5', '-10', '-25', '-50'];
 
+/* CPU戦の選択肢: 強さ × 相手タイプ */
+UI.cpuOptions = function () {
+  var out = [];
+  Object.keys(CFG.MODE.CPU_TIERS).forEach(function (k) {
+    var T = CFG.MODE.CPU_TIERS[k];
+    out.push(T.name + '(+' + T.reward + 'c) : ランダム');
+    TYPES.forEach(function (ty) { out.push(T.name + '(+' + T.reward + 'c) : ' + ty.name); });
+  });
+  return out;
+};
+UI.parseCpu = function (text) {
+  var tier = null, type = 'random';
+  Object.keys(CFG.MODE.CPU_TIERS).forEach(function (k) { if (text.indexOf(CFG.MODE.CPU_TIERS[k].name + '(') === 0) tier = k; });
+  TYPES.forEach(function (ty) { if (text.indexOf(': ' + ty.name) > 0) type = ty.id; });
+  return tier ? { tier: tier, type: type } : null;
+};
+UI.lvLabel = function (P, mid) {
+  var mv = Moves.byId[mid], lv = Lv.get(P, mid);
+  return '[' + mv.rank + ']' + mv.name + ' Lv' + lv + '→' + (lv + 1) + ' (' + Lv.cost(P, mid) + 'c)';
+};
+
 UI.shopInit = function () {
   if (UI.shopReady || !A.has('createShopItemForPlayer')) return;
   UI.shopReady = true;
   var C = CFG.SHOP.CAT;
-  A.shopCategory(C.stats, { customTitle: 'ステータス配分', sortPriority: 40, description: '合計' + CFG.STAT_TOTAL + 'ptを自由に配分' });
-  A.shopCategory(C.moves, { customTitle: '技の編成', sortPriority: 30, description: '所持技から5枠にセット' });
-  A.shopCategory(C.type,  { customTitle: 'タイプ', sortPriority: 20, description: 'タイプを選ぶ(ロビーのみ)' });
-  A.shopCategory(C.info,  { customTitle: '情報・移動', sortPriority: 10, description: '状態確認 / ロビー⇄アリーナ' });
+  A.shopCategory(C.battle, { customTitle: 'バトル', sortPriority: 70, description: 'ランクマッチ / 大乱闘 / CPU戦(ソロ可)' });
+  A.shopCategory(C.gacha,  { customTitle: 'ガチャ', sortPriority: 60, description: 'コインで技・魔法を入手' });
+  A.shopCategory(C.up,     { customTitle: '技強化', sortPriority: 50, description: 'コインで技Lv1〜5' });
+  A.shopCategory(C.moves,  { customTitle: '技の編成', sortPriority: 40, description: '所持技から5枠にセット' });
+  A.shopCategory(C.stats,  { customTitle: 'ステータス', sortPriority: 30, description: '合計' + CFG.STAT_TOTAL + 'ptを自由に配分' });
+  A.shopCategory(C.type,   { customTitle: 'タイプ', sortPriority: 20, description: 'タイプを選ぶ(ロビーのみ)' });
+  A.shopCategory(C.info,   { customTitle: '情報', sortPriority: 10, description: '状態 / ヘルプ / セーブコード' });
 };
 
 UI.shopSupported = function () { return UI.shopReady && A.has('openShop'); };
@@ -2676,6 +3607,66 @@ UI.shopBuild = function (P, only) {
   var id = P.id, C = CFG.SHOP.CAT, img = CFG.SHOP.IMAGE, i, k;
   var put = function (cat, key, item) { UI.shopEnqueue(id, cat, key, item); };
   var gate = CFG.MENU_LOBBY_ONLY ? '\n※ ロビー(安全地帯)でのみ変更できます' : '';
+
+  var coinLine = '所持コイン ' + Eco.fmt(P.coins);
+
+  if (!only || only === C.battle) {
+    var nq = Mode.queue.length, nb = 0, pid;
+    for (pid in Players) if (Players[pid].mode === 'brawl') nb++;
+    put(C.battle, 'b_ranked', {
+      image: img, customTitle: 'ランクマッチ(1vs1) : ' + Rank.label(P.pts), sortPriority: 100, canBuy: true,
+      buyButtonText: P.queued ? '取り消す' : '参加する',
+      description: '木→石→鉄→金→ダイヤ→ムーンオーブ(各Ⅰ〜Ⅲ)。勝利 +' + CFG.MODE.RANKED_WIN.pts + 'pt/+' + CFG.MODE.RANKED_WIN.coin + 'コイン、敗北 ' +
+        CFG.MODE.RANKED_LOSE.pts + 'pt/+' + CFG.MODE.RANKED_LOSE.coin + 'コイン。待機中 ' + nq + '人 / 戦績 ' + P.wins + '勝' + P.losses + '敗\n' +
+        (P.queued ? '★ 対戦相手を探しています' : '参加するとロビーで待機→相手が見つかり次第カウントダウン開始')
+    });
+    put(C.battle, 'b_brawl', {
+      image: img, customTitle: '大乱闘(全員参加)', sortPriority: 90, canBuy: true, buyButtonText: '参加する',
+      description: '全員が敵のフリーアリーナ。キル +' + CFG.MODE.BRAWL_KILL_COIN + 'コイン(連続キルでボーナス)。参加中 ' + nb + '人 / 通算キル ' + P.kills + '\n倒されるとロビーへ戻る'
+    });
+    put(C.battle, 'b_cpu', {
+      image: img, customTitle: 'CPU戦(ソロOK) : コイン稼ぎ・試し撃ち', sortPriority: 80, canBuy: true, buyButtonText: '挑戦する',
+      description: 'タイプ持ちのCPUと1人で戦う。ザコ/強敵/ボスで報酬が変わる。撃破数 ' + P.cpuWins + '\n↓ 強さ と 相手タイプ を選んで「挑戦する」',
+      userInput: { type: 'dropdown', dropdownOptions: UI.cpuOptions() }
+    });
+    put(C.battle, 'b_dummy', {
+      image: img, customTitle: '練習場(ダミーに試し撃ち)', sortPriority: 70, canBuy: true, buyButtonText: '移動する',
+      description: '10タイプのダミーが居る。報酬なし。ビルドの威力確認用' });
+    put(C.battle, 'b_lobby', {
+      image: img, customTitle: 'ロビーへ戻る', sortPriority: 60, canBuy: true, buyButtonText: '戻る',
+      description: '現在: ' + Mode.NAMES[P.mode] + (P.mode === 'ranked' ? '  ※ランクマッチ中は降参(敗北)になります' : '') });
+  }
+
+  if (!only || only === C.gacha) {
+    var rates = RANK_ORDER.map(function (r) { return r + ' ' + CFG.ECON.RATE[r] + '%'; }).join(' / ');
+    Gacha.kinds().forEach(function (kd, gi) {
+      var g = CFG.ECON.GACHA[kd];
+      put(C.gacha, 'g_' + kd, {
+        image: img, customTitle: g.name + ' : ' + g.cost + 'コイン', sortPriority: 100 - gi, canBuy: true, buyButtonText: '引く',
+        description: g.desc + '\n排出率 ' + rates + '\n10連は ' + g.ten + 'コイン(B以上1つ保証)。重複は技Lv+1(Lv5ならコイン還元)\n' + coinLine,
+        userInput: { type: 'dropdown', dropdownOptions: ['1回 (' + g.cost + ')', '10連 (' + g.ten + ')'] }
+      });
+    });
+  }
+
+  if (!only || only === C.up) {
+    for (i = 0; i < CFG.SKILL_SLOTS; i++) {
+      var sm = P.slots[i] ? Moves.byId[P.slots[i]] : null;
+      var slv = sm ? Lv.get(P, sm.id) : 0;
+      put(C.up, 'u_slot_' + i, {
+        image: img, sortPriority: 100 - i, canBuy: !!sm && slv < CFG.ECON.MAX_LV, buyButtonText: '強化',
+        customTitle: sm ? '枠' + (i + 1) + ' ' + sm.name + ' Lv' + slv + (slv < CFG.ECON.MAX_LV ? ' → Lv' + (slv + 1) + ' (' + Lv.cost(P, sm.id) + 'c)' : ' (MAX)') : '枠' + (i + 1) + ' : (空)',
+        description: sm ? Lv.effectText(sm, slv) + '\n威力+' + (CFG.ECON.LV_POWER * 100) + '% / CT-' + (CFG.ECON.LV_CT * 100) + '% / 魔法の効果時間+' + (CFG.ECON.LV_DUR * 100) + '% (Lvごと)\n' + coinLine : '技を編成してください'
+      });
+    }
+    var cand = P.moves.filter(function (m) { return !Lv.isMax(P, m); });
+    cand.sort(function (a, b) { return RANK_ORDER.indexOf(Moves.byId[b].rank) - RANK_ORDER.indexOf(Moves.byId[a].rank); });
+    put(C.up, 'u_any', {
+      image: img, customTitle: '所持技から選んで強化 (' + cand.length + '技)', sortPriority: 50, canBuy: cand.length > 0, buyButtonText: '強化',
+      description: '強化できる技(最大Lv未満)の一覧。' + coinLine + '\n費用 = ランク基本額(C100/B200/A400/S800/SS1500) × 現在Lv',
+      userInput: { type: 'dropdown', dropdownOptions: cand.length ? cand.slice(0, 70).map(function (m) { return UI.lvLabel(P, m); }) : ['(強化できる技なし)'] }
+    });
+  }
 
   if (!only || only === C.stats) {
     var pool = StatUtil.pool(P.stats);
@@ -2701,7 +3692,7 @@ UI.shopBuild = function (P, only) {
     for (i = 0; i < CFG.SKILL_SLOTS; i++) {
       var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
       put(C.moves, 'slot_' + i, {
-        image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + ']' : '(空)'), sortPriority: 100 - i, canBuy: true,
+        image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + '] Lv' + Lv.get(P, mv.id) : '(空)'), sortPriority: 100 - i, canBuy: true,
         buyButtonText: '装備',
         description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ 下のリストから技を選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
         userInput: { type: 'dropdown', dropdownOptions: opts }
@@ -2725,8 +3716,8 @@ UI.shopBuild = function (P, only) {
   if (!only || only === C.info) {
     put(C.info, 'info_status', { image: img, customTitle: '現在の状態をチャットに表示', sortPriority: 100, canBuy: true, buyButtonText: '表示',
       description: 'タイプ・ステータス・5枠の技を表示' });
-    put(C.info, 'info_warp', { image: img, customTitle: 'ロビー ⇄ アリーナ 移動', sortPriority: 90, canBuy: true, buyButtonText: '移動',
-      description: 'ロビーは安全地帯、アリーナはダミーとCPUモブで試し撃ち' });
+    put(C.info, 'info_save', { image: img, customTitle: 'セーブコードを表示', sortPriority: 90, canBuy: true, buyButtonText: '表示',
+      description: 'データは自動保存。念のため引き継ぎ用コードをチャットに表示' });
     put(C.info, 'info_help', { image: img, customTitle: '遊び方 / コマンド', sortPriority: 80, canBuy: true, buyButtonText: '表示', description: 'チャットにヘルプを表示' });
     if (CFG.TEST_MODE) {
       put(C.info, 'info_cd', { image: img, customTitle: '[テスト] CTを全てリセット', sortPriority: 10, canBuy: true, buyButtonText: '実行', description: '全技のクールタイムを0に' });
@@ -2740,7 +3731,44 @@ UI.shopBought = function (id, cat, key, item, input) {
   if (!P) return;
   var C = CFG.SHOP.CAT, res = null, text = String(input === undefined || input === null ? '' : input).trim(), i, k;
 
-  if (cat === C.stats) {
+  if (cat === C.battle) {
+    if (key === 'b_ranked') {
+      if (P.queued) { Mode.cancelQueue(P); res = 'マッチングを取り消した'; }
+      else if (Mode.enterQueue(P)) res = 'ランクマッチの待機を開始(相手が見つかると自動で転送)';
+      else res = '参加できません';
+    }
+    else if (key === 'b_brawl') res = Mode.joinBrawl(P) ? '大乱闘に参加！' : '参加できません';
+    else if (key === 'b_cpu') {
+      var sel = UI.parseCpu(text);
+      if (!sel) res = '強さと相手タイプをリストから選んでください';
+      else res = Mode.startCpu(P, sel.tier, sel.type) ? 'CPU戦を開始！' : '開始できません';
+    }
+    else if (key === 'b_dummy') { Mode.leave(P); Game.toArena(id); res = '練習場へ移動'; }
+    else if (key === 'b_lobby') {
+      if (P.mode === 'ranked' && P.match && P.match.state !== 'done') res = 'ランクマッチ中です。ホットバー7番を2回押すと降参できます';
+      else { Game.toLobby(id); res = 'ロビーへ戻った'; }
+    }
+    UI.shopBuild(P, C.battle);
+  }
+  else if (cat === C.gacha) {
+    var kd = key.slice(2), ten = text.indexOf('10連') === 0;
+    var gr = Gacha.pull(P, kd, ten ? 10 : 1);
+    if (!gr.ok) res = gr.msg;
+    else { res = Gacha.announce(P, gr); UI.shopBuild(P, C.moves); if (P.ui.mode === 'battle') UI.renderBattle(P); }
+    UI.shopBuild(P, C.gacha); UI.shopBuild(P, C.up);
+  }
+  else if (cat === C.up) {
+    var umid = null;
+    if (key.indexOf('u_slot_') === 0) umid = P.slots[parseInt(key.slice(7), 10)];
+    else if (key === 'u_any') {
+      for (i = 0; i < P.moves.length; i++) if (!Lv.isMax(P, P.moves[i]) && UI.lvLabel(P, P.moves[i]) === text) umid = P.moves[i];
+    }
+    if (!umid) res = '強化する技を選んでください';
+    else { var ur = Lv.up(P, umid); res = ur.msg; if (ur.ok) A.fly(id, 'Lv' + Lv.get(P, umid) + ' ' + Moves.byId[umid].name, TYPE_BY_ID[Moves.byId[umid].type].color, 1200); }
+    UI.shopBuild(P, C.up); UI.shopBuild(P, C.gacha); UI.shopBuild(P, C.moves);
+    if (P.ui.mode === 'battle') UI.renderBattle(P);
+  }
+  else if (cat === C.stats) {
     if (!UI.editOk(id, 'ステータス変更')) res = 'ロビーで変更してください';
     else if (key === 'stat_preset') {
       var pn = text.split(':')[0].trim();
@@ -2782,14 +3810,15 @@ UI.shopBought = function (id, cat, key, item, input) {
   }
   else if (cat === C.info) {
     if (key === 'info_status') { UI.printStatus(id); res = 'チャットに表示した'; }
-    else if (key === 'info_warp') { Game.toggleZone(id); res = '移動した'; }
+    else if (key === 'info_save') { UI.printSave(id); res = 'セーブコードをチャットに表示した'; }
     else if (key === 'info_help') { UI.printHelp(id); res = 'チャットに表示した'; }
     else if (key === 'info_cd' && CFG.TEST_MODE) { P.cd = {}; UI.render(P); res = 'CTをリセット'; }
   }
   if (res) { A.shopInfo(id, res); A.msg(id, '[メニュー] ' + res, '#cfe8ff'); }
+  Store.touch(P);
 };
 
-// ======================== 07_main.js ========================
+// ======================== 09_main.js ========================
 /* =====================================================================
  * 特殊・魔法PvP  07_main.js
  *   ゲーム進行 / ロビー・アリーナ自動生成 / ダミー・CPUモブ / Bloxd コールバック
@@ -2821,12 +3850,17 @@ Game.ensureInit = function () {
 Game.newPlayer = function (id) {
   var P = {
     id: id, type: 'normal', stats: StatUtil.copy(STAT_PRESETS.balance),
-    moves: Moves.initialOwned(), slots: [null, null, null, null, null], cd: {}, shown: [],
-    ui: { mode: 'type', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
+    moves: Moves.initialOwned(), lv: {}, slots: [null, null, null, null, null], cd: {}, shown: [],
+    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
+    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0,
+    mode: 'lobby', queued: false, queuedAt: 0, match: null, cpuMob: null, streak: 0, lockUntil: 0, leaveAt: 0,
+    dirty: false, savedAt: 0, fresh: true,
     dead: false, lastClick: 0
   };
   Loadout.setDefault(P);
   Players[id] = P;
+  /* 保存データがあれば上書き(コイン/所持技/技Lv/タイプ/配分/ランク) */
+  P.fresh = !Store.load(P);
   return P;
 };
 
@@ -2845,6 +3879,7 @@ Game.resetStatus = function (id) {
 
 Game.toLobby = function (id) {
   var L = CFG.LOBBY;
+  if (Players[id]) { Players[id].leaveAt = 0; Mode.set(Players[id], 'lobby'); }
   Game.resetStatus(id);
   A.setPos(id, [L.x + 0.5 + U.rand(-3, 3), L.y + 1, L.z + 0.5 + U.rand(-3, 3)]);
   A.stop(id);
@@ -2853,10 +3888,11 @@ Game.toLobby = function (id) {
 
 Game.toArena = function (id) {
   var Ar = CFG.ARENA;
+  if (Players[id] && Players[id].mode !== 'cpu') Mode.set(Players[id], 'cpu');
   Game.resetStatus(id);
   A.setPos(id, [Ar.x - Ar.r + 4, Ar.y + 1, Ar.z + 0.5 + U.rand(-1.5, 1.5)]);
   A.stop(id);
-  A.fly(id, 'アリーナ  ダミーに技を試そう', '#ffcc88', 900);
+  A.fly(id, '練習場 / CPU戦アリーナ  ダミーに技を試そう', '#ffcc88', 900);
 };
 
 Game.toggleZone = function (id) {
@@ -2904,6 +3940,23 @@ Game.queueBuild = function () {
   Game._discJobs(Ar.x, Ar.y - 1, Ar.z, Ar.r, N.floor);
   Game._discJobs(Ar.x, Ar.y - 1, Ar.z, 7, N.inner);
   Game._ringJobs(Ar.x, Ar.y, Ar.z, Ar.r, 4, N.rim, function (x, z) { return x < Ar.x - Ar.r + 4 && Math.abs(z - Ar.z) <= 3; });
+  /* 大乱闘アリーナ */
+  var B = CFG.MODE.BRAWL, Rk = CFG.MODE.RANKED;
+  Game._discJobs(B.x, B.y - 2, B.z, B.r, N.floor);
+  Game._discJobs(B.x, B.y - 1, B.z, B.r, N.floor);
+  Game._discJobs(B.x, B.y - 1, B.z, 5, N.inner);
+  Game._ringJobs(B.x, B.y, B.z, B.r, 4, N.rim);
+  for (var bi = 0; bi < 8; bi++) {
+    (function (bi) {
+      var a = (bi / 8) * Math.PI * 2 + 0.3, px = Math.round(B.x + Math.cos(a) * 12), pz = Math.round(B.z + Math.sin(a) * 12);
+      Game.queue.push(function () { A.rect(px, B.y, pz, px + 1, B.y + 3, pz + 1, N.pillar); });
+    })(bi);
+  }
+  /* ランクマッチアリーナ(小さめの闘技場) */
+  Game._discJobs(Rk.x, Rk.y - 2, Rk.z, Rk.r, N.floor);
+  Game._discJobs(Rk.x, Rk.y - 1, Rk.z, Rk.r, N.floor);
+  Game._discJobs(Rk.x, Rk.y - 1, Rk.z, 4, N.inner);
+  Game._ringJobs(Rk.x, Rk.y, Rk.z, Rk.r, 4, N.rim);
   /* 遮蔽物の柱 */
   for (var i = 0; i < 6; i++) {
     (function (i) {
@@ -2962,11 +4015,7 @@ Game.spawnMobs = function () {
   for (i = 0; i < Game.dummySpots.length; i++) {
     Mobs.spawn({ kind: 'dummy', type: Game.dummySpots[i].type, pos: Game.dummySpots[i].pos });
   }
-  var cpuTypes = ['normal', 'fire', 'grass'];
-  for (i = 0; i < cpuTypes.length; i++) {
-    var a = (i / cpuTypes.length) * Math.PI * 2 + 0.6;
-    Mobs.spawn({ kind: 'cpu', type: cpuTypes[i], pos: [Ar.x + Math.cos(a) * 4 + 0.5, Ar.y + 1, Ar.z + Math.sin(a) * 4 + 0.5] });
-  }
+  /* CPU(ザコ/強敵/ボス)は CPU戦を始めた時にその人専用で出現する(Mode.startCpu) */
 };
 
 Game.printDummies = function (id) {
@@ -2987,6 +4036,7 @@ Game.afterRespawn = function (id) {
   Eng.purge(id);
   P.ui.mode = 'battle';
   Game.toLobby(id);
+  A.healFull(id);
   UI.render(P);
   Eng.applyEffects(id);
 };
@@ -3011,22 +4061,34 @@ Game.watch = function () {
 onPlayerJoin = function (playerId, fromGameReset) {
   safe(function () {
     Game.ensureInit();
+    /* ① 保存データを読んでから(セーブアイテムはインベントリにある) ② 全アイテム削除 ③ サバイバル+アドベンチャー化 */
     var P = Game.newPlayer(playerId);
+    A.clearInv(playerId);
+    A.survivalAdventure(playerId);
+    A.healFull(playerId);
     Game.toLobby(playerId);
     if (!Game.built && !Game.building && Game.tries === 0) Game.queueBuild();
+    Store.save(P, true);                       // 削除したセーブアイテムを書き直す
     UI.render(P);
     UI.shopBuild(P);
     Eng.applyEffects(playerId);
-    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まず B キーでメニューを開き、タイプを選んでください', '#ffe070');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / Bキー(or 9番 or !menu)=ステータス配分・技の編成・タイプ変更 / !help', '#cfe8ff');
-    A.msg(playerId, 'ロビーは安全地帯(ここで配分・編成を変更)。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
+    if (P.fresh) {
+      A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ 初回ボーナス ' + Eco.fmt(P.coins) + 'コインで ガチャを引いてみよう', '#ffe070');
+    } else {
+      A.msg(playerId, '★ おかえり！ セーブデータを読み込んだ  コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / 所持技' + P.moves.length, '#ffe070');
+    }
+    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/CPU戦(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=CPU戦 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
   }, null, 'onPlayerJoin');
 };
 
 onPlayerLeave = function (playerId, serverIsShuttingDown) {
   safe(function () {
+    var P = Players[playerId];
+    if (P) { Mode.leave(P); Store.save(P, true); }
     Eng.purge(playerId);
     delete Players[playerId];
+    delete Store.last[playerId];
   }, null, 'onPlayerLeave');
 };
 
@@ -3079,7 +4141,13 @@ onPlayerSwapInvenSlots = function () { return 'preventChange'; };
 onPlayerMoveInvenItemWithAmt = function () { return 'preventChange'; };
 
 onClose = function (serverIsShuttingDown) {
+  safe(Store.saveAll, null, 'onClose.save');
   safe(Mesh.clearAll, null, 'onClose');
+};
+
+/* 定期保存(公式コールバック。無い環境でも tick 側で自動保存する) */
+doPeriodicSave = function () {
+  safe(Store.saveAll, null, 'doPeriodicSave');
 };
 
 tick = function (ms) {
@@ -3087,6 +4155,8 @@ tick = function (ms) {
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
+  safe(Mode.update, null, 'mode');
+  safe(Store.pump, null, 'store');
   safe(UI.shopPump, null, 'shopPump');
   Game.watchN++;
   if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');

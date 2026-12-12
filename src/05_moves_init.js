@@ -135,6 +135,22 @@ M({ id: 'gh_sky',    name: 'ファントムレイン',   type: 'ghost', cat: 'at
 M({ id: 'gh_summon', name: 'ナイトサモン',       type: 'ghost', cat: 'support',  rank: 'A', kind: 'summon',    power: 100, range: 20,  ct: 17, n: 3, dur: 14,
     desc: '夜の使い魔を3体召喚して敵を追わせる' });
 
+/* ------------------- S ランク(ガチャ専用・計7技) ------------------- */
+M({ id: 'n_judge',  name: 'ジャッジメントエッジ', type: 'normal',   cat: 'phys',     rank: 'S', kind: 'combo',     power: 165, range: 4,  ct: 22, hits: 6, gap: 0.15, lunge: 4, kb: 9,
+    desc: '裁きの刃で6連斬り' });
+M({ id: 'e_rail',   name: 'レールカノン',         type: 'electric', cat: 'spec',     rank: 'S', kind: 'beam',      power: 210, range: 30, ct: 25, width: 1.6, windup: 0.4, kb: 10,
+    desc: '超高電圧の閃光で一直線に貫く' });
+M({ id: 'w_tide',   name: 'タイダル・ドミニオン', type: 'water',    cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 170, range: 20, ct: 24, radius: 5.5, dur: 7, tick: 0.5,
+    desc: '大海の領域を展開し、中の敵を継続ダメージ' });
+M({ id: 'd_abyss',  name: 'アビス・コラプス',     type: 'dark',     cat: 'atkMagic', rank: 'S', kind: 'zone',      power: 190, range: 20, ct: 27, radius: 5, dur: 6, tick: 0.5, pull: 4,
+    desc: '深淵を開き、敵を引き込んで継続ダメージ' });
+M({ id: 's_dome',   name: 'フォートレス・ドーム', type: 'steel',    cat: 'support',  rank: 'S', kind: 'barrier',   power: 260, range: 0,  ct: 22, dur: 10,
+    desc: '要塞の障壁で超大ダメージを吸収' });
+M({ id: 'g_yggdra', name: 'ユグドラシルの恵み',   type: 'grass',    cat: 'support',  rank: 'S', kind: 'healZone',  power: 200, range: 5,  ct: 24, radius: 5, dur: 10, tick: 0.6,
+    desc: '世界樹の癒やしで広範囲を長時間回復' });
+M({ id: 'gh_requiem', name: 'レクイエム・サモン', type: 'ghost',    cat: 'support',  rank: 'S', kind: 'summon',    power: 150, range: 22, ct: 26, n: 5, dur: 16,
+    desc: '亡霊の軍勢を5体召喚して敵を追わせる' });
+
 /* ------------------- テスト用 SS（初期所持・計2技） ------------------- */
 M({ id: 'i_zero',  name: 'ぜったいれいど',     type: 'ice',  cat: 'spec',     rank: 'SS', kind: 'ohko',    power: 9999, range: 16, ct: 40, windup: 0.9, cone: 0.93,
     desc: '【一撃必殺】詠唱後、正面の敵を氷結粉砕。バリアで防げる' });
@@ -147,11 +163,23 @@ M({ id: 'f_ragna', name: 'ラグナロク・メテオ', type: 'fire', cat: 'atkM
 Moves.ids = function () { return Moves.list.map(function (m) { return m.id; }); };
 Moves.ofType = function (type) { return Moves.list.filter(function (m) { return m.type === type; }); };
 
-/* 初回参加時の所持技: 全技(ランクC〜A 50技 + テストSS) */
-Moves.initialOwned = function () { return Moves.ids(); };
+/* 初回参加時の所持技(スターター): ランクCの全技 + 各タイプの先頭1技 */
+Moves.initialOwned = function () {
+  var out = [], seen = {};
+  Moves.list.forEach(function (m) { if (m.rank === 'C' && !seen[m.id]) { seen[m.id] = 1; out.push(m.id); } });
+  TYPE_IDS.forEach(function (t) {
+    var l = Moves.ofType(t).filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S'; });
+    if (l.length && !seen[l[0].id]) { seen[l[0].id] = 1; out.push(l[0].id); }
+  });
+  return out;
+};
 
-/* そのタイプの標準編成(通常のC〜A技を定義順に5つ) */
-Moves.defaultLoadout = function (type) {
-  var l = Moves.ofType(type).filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S'; });
-  return l.slice(0, CFG.SKILL_SLOTS).map(function (m) { return m.id; });
+/* そのタイプの標準編成: 所持している技のうち、そのタイプ → 他タイプの順(C〜A技を定義順)で5つ。
+ * owned を省略すると全技から選ぶ */
+Moves.defaultLoadout = function (type, owned) {
+  var has = function (m) { return !owned || owned.indexOf(m.id) >= 0; };
+  var pool = Moves.list.filter(function (m) { return m.rank !== 'SS' && m.rank !== 'S' && has(m); });
+  var own = pool.filter(function (m) { return m.type === type; });
+  var rest = pool.filter(function (m) { return m.type !== type; });
+  return own.concat(rest).slice(0, CFG.SKILL_SLOTS).map(function (m) { return m.id; });
 };

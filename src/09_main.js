@@ -29,12 +29,17 @@ Game.ensureInit = function () {
 Game.newPlayer = function (id) {
   var P = {
     id: id, type: 'normal', stats: StatUtil.copy(STAT_PRESETS.balance),
-    moves: Moves.initialOwned(), slots: [null, null, null, null, null], cd: {}, shown: [],
-    ui: { mode: 'type', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
+    moves: Moves.initialOwned(), lv: {}, slots: [null, null, null, null, null], cd: {}, shown: [],
+    ui: { mode: 'battle', page: 0, filter: 0, target: 0, step: 1, sign: 1, typePage: 0 },
+    coins: CFG.ECON.START_COINS, pts: 0, wins: 0, losses: 0, kills: 0, cpuWins: 0, pulls: 0,
+    mode: 'lobby', queued: false, queuedAt: 0, match: null, cpuMob: null, streak: 0, lockUntil: 0, leaveAt: 0,
+    dirty: false, savedAt: 0, fresh: true,
     dead: false, lastClick: 0
   };
   Loadout.setDefault(P);
   Players[id] = P;
+  /* 保存データがあれば上書き(コイン/所持技/技Lv/タイプ/配分/ランク) */
+  P.fresh = !Store.load(P);
   return P;
 };
 
@@ -53,6 +58,7 @@ Game.resetStatus = function (id) {
 
 Game.toLobby = function (id) {
   var L = CFG.LOBBY;
+  if (Players[id]) { Players[id].leaveAt = 0; Mode.set(Players[id], 'lobby'); }
   Game.resetStatus(id);
   A.setPos(id, [L.x + 0.5 + U.rand(-3, 3), L.y + 1, L.z + 0.5 + U.rand(-3, 3)]);
   A.stop(id);
@@ -61,10 +67,11 @@ Game.toLobby = function (id) {
 
 Game.toArena = function (id) {
   var Ar = CFG.ARENA;
+  if (Players[id] && Players[id].mode !== 'cpu') Mode.set(Players[id], 'cpu');
   Game.resetStatus(id);
   A.setPos(id, [Ar.x - Ar.r + 4, Ar.y + 1, Ar.z + 0.5 + U.rand(-1.5, 1.5)]);
   A.stop(id);
-  A.fly(id, 'アリーナ  ダミーに技を試そう', '#ffcc88', 900);
+  A.fly(id, '練習場 / CPU戦アリーナ  ダミーに技を試そう', '#ffcc88', 900);
 };
 
 Game.toggleZone = function (id) {
@@ -112,6 +119,23 @@ Game.queueBuild = function () {
   Game._discJobs(Ar.x, Ar.y - 1, Ar.z, Ar.r, N.floor);
   Game._discJobs(Ar.x, Ar.y - 1, Ar.z, 7, N.inner);
   Game._ringJobs(Ar.x, Ar.y, Ar.z, Ar.r, 4, N.rim, function (x, z) { return x < Ar.x - Ar.r + 4 && Math.abs(z - Ar.z) <= 3; });
+  /* 大乱闘アリーナ */
+  var B = CFG.MODE.BRAWL, Rk = CFG.MODE.RANKED;
+  Game._discJobs(B.x, B.y - 2, B.z, B.r, N.floor);
+  Game._discJobs(B.x, B.y - 1, B.z, B.r, N.floor);
+  Game._discJobs(B.x, B.y - 1, B.z, 5, N.inner);
+  Game._ringJobs(B.x, B.y, B.z, B.r, 4, N.rim);
+  for (var bi = 0; bi < 8; bi++) {
+    (function (bi) {
+      var a = (bi / 8) * Math.PI * 2 + 0.3, px = Math.round(B.x + Math.cos(a) * 12), pz = Math.round(B.z + Math.sin(a) * 12);
+      Game.queue.push(function () { A.rect(px, B.y, pz, px + 1, B.y + 3, pz + 1, N.pillar); });
+    })(bi);
+  }
+  /* ランクマッチアリーナ(小さめの闘技場) */
+  Game._discJobs(Rk.x, Rk.y - 2, Rk.z, Rk.r, N.floor);
+  Game._discJobs(Rk.x, Rk.y - 1, Rk.z, Rk.r, N.floor);
+  Game._discJobs(Rk.x, Rk.y - 1, Rk.z, 4, N.inner);
+  Game._ringJobs(Rk.x, Rk.y, Rk.z, Rk.r, 4, N.rim);
   /* 遮蔽物の柱 */
   for (var i = 0; i < 6; i++) {
     (function (i) {
@@ -170,11 +194,7 @@ Game.spawnMobs = function () {
   for (i = 0; i < Game.dummySpots.length; i++) {
     Mobs.spawn({ kind: 'dummy', type: Game.dummySpots[i].type, pos: Game.dummySpots[i].pos });
   }
-  var cpuTypes = ['normal', 'fire', 'grass'];
-  for (i = 0; i < cpuTypes.length; i++) {
-    var a = (i / cpuTypes.length) * Math.PI * 2 + 0.6;
-    Mobs.spawn({ kind: 'cpu', type: cpuTypes[i], pos: [Ar.x + Math.cos(a) * 4 + 0.5, Ar.y + 1, Ar.z + Math.sin(a) * 4 + 0.5] });
-  }
+  /* CPU(ザコ/強敵/ボス)は CPU戦を始めた時にその人専用で出現する(Mode.startCpu) */
 };
 
 Game.printDummies = function (id) {
@@ -195,6 +215,7 @@ Game.afterRespawn = function (id) {
   Eng.purge(id);
   P.ui.mode = 'battle';
   Game.toLobby(id);
+  A.healFull(id);
   UI.render(P);
   Eng.applyEffects(id);
 };
@@ -219,22 +240,34 @@ Game.watch = function () {
 onPlayerJoin = function (playerId, fromGameReset) {
   safe(function () {
     Game.ensureInit();
+    /* ① 保存データを読んでから(セーブアイテムはインベントリにある) ② 全アイテム削除 ③ サバイバル+アドベンチャー化 */
     var P = Game.newPlayer(playerId);
+    A.clearInv(playerId);
+    A.survivalAdventure(playerId);
+    A.healFull(playerId);
     Game.toLobby(playerId);
     if (!Game.built && !Game.building && Game.tries === 0) Game.queueBuild();
+    Store.save(P, true);                       // 削除したセーブアイテムを書き直す
     UI.render(P);
     UI.shopBuild(P);
     Eng.applyEffects(playerId);
-    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まず B キーでメニューを開き、タイプを選んでください', '#ffe070');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / Bキー(or 9番 or !menu)=ステータス配分・技の編成・タイプ変更 / !help', '#cfe8ff');
-    A.msg(playerId, 'ロビーは安全地帯(ここで配分・編成を変更)。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
+    if (P.fresh) {
+      A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ 初回ボーナス ' + Eco.fmt(P.coins) + 'コインで ガチャを引いてみよう', '#ffe070');
+    } else {
+      A.msg(playerId, '★ おかえり！ セーブデータを読み込んだ  コイン ' + Eco.fmt(P.coins) + ' / ランク ' + Rank.label(P.pts) + ' / 所持技' + P.moves.length, '#ffe070');
+    }
+    A.msg(playerId, 'Bキー = メニュー: [バトル] ランクマッチ/大乱闘/CPU戦(ソロOK)  [ガチャ]  [技強化]  [技の編成]  [ステータス]  [タイプ]', '#cfe8ff');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / ホットバー7番=CPU戦 8番=大乱闘 0番=ランクマッチ / !help', '#cfe8ff');
   }, null, 'onPlayerJoin');
 };
 
 onPlayerLeave = function (playerId, serverIsShuttingDown) {
   safe(function () {
+    var P = Players[playerId];
+    if (P) { Mode.leave(P); Store.save(P, true); }
     Eng.purge(playerId);
     delete Players[playerId];
+    delete Store.last[playerId];
   }, null, 'onPlayerLeave');
 };
 
@@ -287,7 +320,13 @@ onPlayerSwapInvenSlots = function () { return 'preventChange'; };
 onPlayerMoveInvenItemWithAmt = function () { return 'preventChange'; };
 
 onClose = function (serverIsShuttingDown) {
+  safe(Store.saveAll, null, 'onClose.save');
   safe(Mesh.clearAll, null, 'onClose');
+};
+
+/* 定期保存(公式コールバック。無い環境でも tick 側で自動保存する) */
+doPeriodicSave = function () {
+  safe(Store.saveAll, null, 'doPeriodicSave');
 };
 
 tick = function (ms) {
@@ -295,6 +334,8 @@ tick = function (ms) {
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
+  safe(Mode.update, null, 'mode');
+  safe(Store.pump, null, 'store');
   safe(UI.shopPump, null, 'shopPump');
   Game.watchN++;
   if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');

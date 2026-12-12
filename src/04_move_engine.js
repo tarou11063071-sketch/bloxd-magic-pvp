@@ -117,7 +117,8 @@ Ent.stat = function (id, key) {
     var pa = TYPE_BY_ID[P.type].passive;
     if (key === 'def' && pa.defMult) v *= pa.defMult;
   } else {
-    v = MOB_STATS[key] || 100;
+    var mm = Mobs.byId[id];
+    v = (mm && mm.stats && mm.stats[key]) || MOB_STATS[key] || 100;
   }
   return v * Status.mult(id, key);
 };
@@ -215,7 +216,7 @@ Eng.cone = function (src, pos, dir, range, cosMin) {
   var out = [], hd = V.hdir(dir), i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var vx = t.center[0] - pos[0], vz = t.center[2] - pos[2], dy = t.center[1] - (pos[1] + 0.9);
     var d = Math.sqrt(vx * vx + vz * vz);
     if (d > range + 0.5 || Math.abs(dy) > 3.2) continue;
@@ -234,7 +235,7 @@ Eng.cone3 = function (src, origin, dir, range, cosMin) {
   var out = [], i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var v = V.sub(t.center, origin), d = V.len(v);
     if (d > range) continue;
     if (d > 1.5 && V.dot(v, dir) / d < cosMin) continue;
@@ -249,7 +250,7 @@ Eng.radius = function (src, pos, r) {
   var out = [], i, t;
   for (i = 0; i < Eng.snap.length; i++) {
     t = Eng.snap[i];
-    if (t.id === src || !t.ok) continue;
+    if (t.id === src || !t.ok || !Mode.targetOk(src, t)) continue;
     var dx = t.center[0] - pos[0], dz = t.center[2] - pos[2];
     if (Math.sqrt(dx * dx + dz * dz) <= r + 0.4 && Math.abs(t.center[1] - pos[1]) <= r + 2.5) out.push(t);
   }
@@ -331,10 +332,13 @@ Combat.canHit = function (src, tgt) {
   var s = St[tgt];
   if (s && s.invuln > U.now()) return false;
   if (Players[tgt]) {
+    if (Players[src] && !Mode.pvpOk(src, tgt)) return false;     // PvPはランク対戦相手/大乱闘の参加者同士のみ
     var tp = A.pos(tgt);
     if (tp && Eng.inSafe(tp)) return false;
     var sp = A.pos(src);
     if (sp && Eng.inSafe(sp)) return false;
+  } else if (Players[src] && Players[src].mode === 'lobby') {
+    return false;                                                 // ロビーからは何も攻撃できない
   }
   return true;
 };
@@ -356,6 +360,7 @@ Combat.applyDamage = function (id, pts, src, mvName) {
 };
 
 Combat.announceKill = function (src, id, mvName) {
+  safe(function () { Mode.onKill(src, id); }, null, 'onKill');
   A.broadcast('★ ' + Ent.label(src) + ' が ' + Ent.label(id) + ' を倒した！' + (mvName ? '（' + mvName + '）' : ''), '#ffd070');
 };
 
@@ -473,14 +478,24 @@ Combat.heal = function (id, pts) {
  * Mobs: タイプ持ちダミー / CPUモブ（HPは仮想）
  * ------------------------------------------------------------------- */
 Mobs.spawn = function (o) {
-  /* o: { kind:'dummy'|'cpu', type, pos, label } */
+  /* o: { kind:'dummy'|'cpu', type, pos, label, hp, stats, reward, owner, tier } */
   var label = o.label || ((o.kind === 'cpu' ? 'CPU' : 'ダミー') + '[' + TYPE_BY_ID[o.type].name + ']');
+  var hp = o.hp || CFG.BAL.MOB_HP;
   var id = A.spawnMob(o.kind, o.pos, label);
-  var m = { id: id, kind: o.kind, type: o.type, hp: CFG.BAL.MOB_HP, max: CFG.BAL.MOB_HP, home: o.pos,
+  var m = { id: id, kind: o.kind, type: o.type, hp: hp, max: hp, home: o.pos, stats: o.stats || null,
+            reward: o.reward || 0, owner: o.owner || null, tier: o.tier || null, once: !!o.once, atkAt: 0,
             dead: !id, label: label, respawnAt: id ? 0 : U.now() + 3000, miss: 0, spec: o };
   if (id) Mobs.byId[id] = m;
   Mobs.list.push(m);
   return m;
+};
+
+/* 使い捨てモブ(CPU戦)の完全撤去 */
+Mobs.drop = function (m) {
+  if (m.id !== null && m.id !== undefined) { A.remove(m.id); delete Mobs.byId[m.id]; Status.clear(m.id); }
+  m.id = null; m.dead = true; m.gone = true;
+  var k = Mobs.list.indexOf(m);
+  if (k >= 0) Mobs.list.splice(k, 1);
 };
 
 Mobs.hurt = function (id, pts, src, mvName) {
@@ -497,6 +512,31 @@ Mobs.die = function (m, src, mvName) {
   m.id = null;
   m.respawnAt = U.now() + CFG.BAL.RESPAWN_MOB_MS;
   if (src && Players[src]) A.fly(src, m.label + ' 撃破！', '#ffd070', 1000);
+  safe(function () { Mode.onMobDie(m, src); }, null, 'onMobDie');
+  if (m.once) Mobs.drop(m);
+};
+
+/* CPUの攻撃: 自分のタイプの技を一定間隔で撃つ(近くのCPU戦参加者へ) */
+Mobs.attack = function (m, p) {
+  var t = U.now();
+  if (t < m.atkAt) return;
+  var T = m.tier ? CFG.MODE.CPU_TIERS[m.tier] : null;
+  if (!T) return;
+  var best = null, bd = CFG.MODE.CPU_RANGE;
+  for (var i = 0; i < Eng.snap.length; i++) {
+    var e = Eng.snap[i];
+    if (!e.isP || !e.ok || !Players[e.id] || Players[e.id].mode !== 'cpu') continue;
+    if (m.owner && e.id !== m.owner) continue;
+    var d = V.dist(e.center, p);
+    if (d < bd) { bd = d; best = e; }
+  }
+  if (!best) return;
+  m.atkAt = t + T.gapMs;
+  var list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
+  var mv = list.length ? U.pick(list) : Moves.list[0];
+  var power = Math.min(mv.power, 90) * T.power;
+  Fx.line([p[0], p[1] + 1.4, p[2]], best.center, m.type, 1.2, 350);
+  Combat.hit(m.id, best.id, mv, power, { dir: V.sub(best.center, p), kb: 4, up: 1, quiet: true });
 };
 
 Mobs.update = function () {
@@ -504,18 +544,22 @@ Mobs.update = function () {
   for (var i = 0; i < Mobs.list.length; i++) {
     var m = Mobs.list[i];
     if (m.dead) {
-      if (t >= m.respawnAt && Eng.nearPlayer(m.home, 90)) {
+      if (!m.once && t >= m.respawnAt && Eng.nearPlayer(m.home, 90)) {
         var id = A.spawnMob(m.kind, m.home, m.label);
         if (id) { m.id = id; m.dead = false; m.hp = m.max; Mobs.byId[id] = m; }
         else m.respawnAt = t + 3000;
       }
       continue;
     }
-    if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     var p = A.pos(m.id);
+    if (p && m.tier && Eng.tickN % 5 === i % 5) Mobs.attack(m, p);
+    if (Eng.tickN % 15 !== i % 15) continue;      // 1体あたり約0.5秒に1回
     if (!p) {
       m.miss++;
-      if (m.miss >= 3) { delete Mobs.byId[m.id]; m.id = null; m.dead = true; m.respawnAt = t + 1500; m.miss = 0; }
+      if (m.miss >= 3) {
+        if (m.once) { Mobs.drop(m); i--; continue; }
+        delete Mobs.byId[m.id]; m.id = null; m.dead = true; m.respawnAt = t + 1500; m.miss = 0;
+      }
       continue;
     }
     m.miss = 0;
@@ -726,6 +770,28 @@ function defineMove(d) {
   return d;
 }
 
+/* 技レベル(Lv1〜5)を反映した技定義(コピー)。威力UP / CT短縮 / 魔法の効果時間UP */
+Moves._lv = {};
+Moves.at = function (mv, lv) {
+  lv = U.clamp(Math.round(lv || 1), 1, CFG.ECON.MAX_LV);
+  if (lv === 1) return mv;
+  var key = mv.id + '@' + lv, c = Moves._lv[key];
+  if (c) return c;
+  var E = CFG.ECON, n = lv - 1;
+  c = {};
+  for (var k in mv) c[k] = mv[k];
+  c.lv = lv;
+  if (mv.kind !== 'ohko') {
+    c.power = Math.round(mv.power * (1 + E.LV_POWER * n));
+    if (mv.strike) c.strike = Math.round(mv.strike * (1 + E.LV_POWER * n));
+  }
+  c.ct = U.r1(mv.ct * (1 - E.LV_CT * n));
+  if (mv.dur && CATS[mv.cat].magic) c.dur = U.r1(mv.dur * (1 + E.LV_DUR * n));
+  Moves._lv[key] = c;
+  return c;
+};
+Moves.lvOf = function (P, mid) { return (P.lv && P.lv[mid]) || 1; };
+
 /* ---------------------------------------------------------------------
  * 発動
  * ------------------------------------------------------------------- */
@@ -745,8 +811,11 @@ Eng.cast = function (id, slot) {
   if (!mid) { A.fly(id, 'この枠に技が無い（メニューで編成）', '#aaaaaa'); return false; }
   var mv = Moves.byId[mid];
   if (!mv) return false;
+  mv = Moves.at(mv, Moves.lvOf(P, mid));
   var t = U.now();
   if (!Ent.alive(id)) return false;
+  if (P.mode === 'lobby' && mv.cat !== 'support') { A.fly(id, 'ロビーでは攻撃技は使えない（バトルへ！）', '#aaaaaa', 800); return false; }
+  if ((P.lockUntil || 0) > t) { A.fly(id, '開始までお待ちください…', '#aaaaaa', 500); return false; }
   if (Status.isBound(id)) { A.fly(id, '拘束中で技が出せない！', '#9ff0ff', 700); return false; }
   if ((P.cd[mid] || 0) > t) {
     A.fly(id, mv.name + ' …あと' + U.r1((P.cd[mid] - t) / 1000) + '秒', '#aaaaaa', 500);

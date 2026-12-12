@@ -19,7 +19,7 @@ var OUT = path.join(ROOT, 'dist_world_code.js');
 /* 結合順（依存順）。ここに無い src/*.js があればエラーにする */
 var FILES = [
   '01_config.js', '02_types.js', '03_mesh_mgr.js', '04_move_engine.js',
-  '05_moves_init.js', '06_ui.js', '07_main.js'
+  '05_moves_init.js', '06_progress.js', '07_modes.js', '08_ui.js', '09_main.js'
 ];
 
 var WORLD_CODE_SOFT_LIMIT = 200 * 1024; // 目安(バイト)。超えたら警告のみ

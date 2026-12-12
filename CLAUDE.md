@@ -22,8 +22,10 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 | `src/03_mesh_mgr.js` | **`Mesh`(メッシュ一元管理)** と `Fx`(演出ヘルパー) |
 | `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/`Sched`/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
 | `src/05_moves_init.js` | 初期50技 + SS2技のデータ(`M({...})`) |
-| `src/06_ui.js` | ホットバー型メニュー / ステータス振り / 編成 / タイプ選択 / チャットコマンド |
-| `src/07_main.js` | `Game`(ロビー/アリーナ生成・ダミー/CPU) と Bloxd コールバック(`tick`, `onPlayerJoin` …) |
+| `src/06_progress.js` | `Eco`(コイン) / `Gacha`(3種) / `Lv`(技Lv1〜5) / `Rank`(木〜ムーンオーブ) / `Store`(永続保存) |
+| `src/07_modes.js` | `Mode`: ランクマッチ(1vs1) / 大乱闘 / CPU戦。PvP可否 `Mode.pvpOk` もここ |
+| `src/08_ui.js` | Bキーのショップ画面(バトル/ガチャ/技強化/編成/ステータス/タイプ/情報) / ホットバー / チャットコマンド |
+| `src/09_main.js` | `Game`(ロビー・3アリーナ生成・ダミー) と Bloxd コールバック(`tick`, `onPlayerJoin`, `doPeriodicSave` …) |
 
 全ファイルは**単一スコープに結合**される（モジュール無し）。トップレベル名は一意にすること(`build.js`が重複を検出)。
 
@@ -73,9 +75,16 @@ M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B
 
 ## ゲーム仕様の要点
 
+- **入室時**: 保存データを読む → `clearInventory`で全アイテム削除 → サバイバル+アドベンチャー化(`A.survivalAdventure`: `setGameMode`が有れば使い、無ければ `setClientOptions({canChange:false})`) → ロビーへ。
+- **ガチャ**(`CFG.ECON`): 技(物理/特殊)・魔法(攻撃/補助)・ミックス。排出率 C52/B30/A13/S4.5/SS0.5%、10連はB以上1つ保証、重複は技Lv+1(Lv5ならコイン還元)。該当ランクが空なら一段下から出す。
+- **技Lv**: Lv1〜5。威力+8%/CT-5%/魔法の効果時間+10% per Lv。実体は `Moves.at(mv, lv)`(コピー)で、`Eng.cast` が差し替える。技定義の原本は書き換えない。費用=ランク基本額×現在Lv。
+- **モード**(`P.mode` = lobby/ranked/brawl/cpu): PvPが通るのは「大乱闘の参加者同士」と「ランクの対戦相手(カウントダウン後)」だけ。ロビーでは攻撃技不可。CPU戦のCPUは `Mobs.spawn({once:true, owner, tier})` の使い捨て(撃破/離脱/ロビー帰還で `Mobs.drop`)。
+- **ランク**: 100ptごとに1段階(木Ⅰ=0pt … ムーンオーブⅢ=1700pt〜)。勝 +30(格上ほど多め) / 負 -18 / 引分 0、コインも付与。
+- **保存**(`Store`): コイン/所持技/技Lv/タイプ/配分/編成/ランク/戦績を JSON 化(技はインデックスで保存 → **新しい技は `Moves.list` の末尾側に足し、既存の並びを崩さない**)。書き込み先は ①Bloxdの永続API(候補名 `CFG.SAVE.NATIVE_*`) ②インベントリ30番の非表示セーブアイテム ③サーバーメモリ。`!save`でコード表示。`!load`と`!give`は `TEST_MODE` のみ(公開時はチート防止のため無効)。
+
 - 10タイプ(単タイプ固定・ロビーで変更可)、固有パッシブは `TYPES[].passive`(`02_types.js`)。
 - ステータス6種(HP/攻撃/特攻/魔法/防御/素早さ)を合計500ptで自由配分(`StatUtil`)。いつでもメニューか `!stat`/`!preset` で振り直し。
-- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / 7=ロビー⇄アリーナ / 8=テスト用CTリセット / 9=メニュー(=Bキー画面を開く)。技アイテムはインベントリ操作で動かせない。
+- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / ロビーでは 7=CPU戦(ザコ) 8=大乱闘 9=メニュー(Bキー画面) 0=ランクマッチ、バトル中は 7=ロビーへ(ランク中は2回押しで降参) 8=テスト用CTリセット。技アイテムはインベントリ操作で動かせない。
 - 素手のダメージは `onPlayerDamagingOtherPlayer` で無効化。ダメージは全て技エンジン経由。ロビー(安全地帯)ではPvPダメージ無し。
 - クールタイムは**技IDごと**に保持（枠入れ替えでの回避を防ぐ）。
 - ダミー/CPUモブの HP は仮想HP(`Mobs`)。プレイヤーの HP は Bloxd の実HPを `Calc.effHP` で換算して増減する。
@@ -101,18 +110,21 @@ API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古�
 | ショップ項目 | `image` は `'info-circle'`(ドキュメントの例)を全項目に使用。`canBuy:true`・コスト無しで購入できるかは実機確認 |
 | `applyEffect` の `{inbuiltLevel}` | 効果名 `Speed`/`Slowness`/`Jump Boost` は確認済み。レベル指定のキー名は未確認 |
 | `getMaxHealth` | ドキュメントに無い。無ければ最大HP=100として扱う |
+| **プレイヤー永続データAPI** | 入手できたドキュメントに**存在しない**(`doPeriodicSave` のコメントに「custom db values」とあるのみ)。そのため上記②(インベントリのセーブアイテム。`getItemSlot`/`setItemSlot`はドキュメントにある)が実質の保存先。**ワールドがプレイヤーのインベントリを永続化する設定であることが前提** → 実機で「退出→再入室でコインが戻るか」要確認。戻らない場合は `A`/`Store` に正しいAPI名を足す |
+| ゲームモード(サバイバル/アドベンチャー) | `setGameMode` 系APIはドキュメントに無い。`setClientOptions({canChange:false})` で近い状態にしている(HPはBloxd標準のまま) |
 | モブ名 | `Pig`/`Cow`/`Zombie`/`Draugr Zombie`(候補順に試す。ドキュメントに一覧なし) |
 | サウンド名 | `CFG.SOUND`(`hitHurt`)。失敗した名前は以後スキップ |
 | `CFG.IMPULSE` | `applyImpulse` の体感の強さ。突進/ノックバックが弱い/強いならこの倍率を調整 |
 
 ## 座標とテスト環境
 
-- ロビー `CFG.LOBBY`(0,150,0) と アリーナ `CFG.ARENA`(64,150,0) を空中に自動生成（地形と干渉しないよう y=150）。最初の参加者が入ると生成開始。
-- アリーナ: 10タイプのダミー(各タイプ色のタイル上)とCPUゾンビ3体。倒しても数秒で復活。
-- テスト用コマンド(`CFG.TEST_MODE`): `!cd` `!dummies` `!mesh` `!debug` `!clear`。公開時は `TEST_MODE:false`。
+- ロビー `CFG.LOBBY`(0,150,0) / 練習場・CPU戦 `CFG.ARENA`(64,150,0) / 大乱闘 `CFG.MODE.BRAWL`(140,150,0) / ランクマッチ `CFG.MODE.RANKED`(220,150,0) を空中に自動生成（地形と干渉しないよう y=150）。最初の参加者が入ると生成開始。
+- 練習場(ARENA): 10タイプのダミー(報酬なし・倒しても数秒で復活)。CPU戦はここに専用CPUを出す。
+- チャット: `!battle !ranked !cancel !brawl !cpu [easy|mid|boss] [タイプ] !gacha <move|magic|mix> [10] !up <枠> !coin !rank !save`
+- テスト用コマンド(`CFG.TEST_MODE`): `!cd` `!dummies` `!mesh` `!debug` `!clear` `!give <コイン>` `!load <コード>`。公開時は `TEST_MODE:false`。
 
 ## スモークテスト(`tools/smoke_test.js`)が見ているもの
 
 相性表100通りを仕様と突き合わせ / 50技の内訳(物理2・特殊1・攻撃魔法1・補助魔法1 ×10タイプ) / ランクCT範囲 /
-全52技の実発動(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
-API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
+全59技の実発動(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
+ガチャ(3種のカテゴリ/ランク確率/10連保証/重複) / 技Lv(威力・CT・効果時間・費用) / 保存(再入室で復元・改ざんコード耐性・入室時の全アイテム削除) / ランクマッチ(マッチング・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルコイン) / CPU戦(報酬・CPU攻撃・後始末) / API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
