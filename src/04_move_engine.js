@@ -741,6 +741,8 @@ Mobs.hurt = function (id, pts, src, mvName) {
 Mobs.die = function (m, src, mvName) {
   m.dead = true;
   var id = m.id;
+  var dp = id !== null ? A.pos(id) : null;
+  if (dp && m.run) safe(function () { Colo.deathFx(m, dp); }, null, 'deathFx');
   if (id !== null) { A.remove(id); delete Mobs.byId[id]; Status.clear(id); }
   m.id = null;
   m.respawnAt = U.now() + CFG.BAL.RESPAWN_MOB_MS;
@@ -769,6 +771,8 @@ Mobs.attack = function (m, p) {
     return ri >= lo && ri <= ai.rankMax && x.cat !== 'support' && x.kind !== 'ohko';
   });
   if (!list.length) list = Moves.ofType(m.type).filter(function (x) { return x.cat !== 'support' && x.kind !== 'ohko' && x.rank !== 'SS'; });
+  /* コロシアム: 半分は予告(赤い円)つきの攻撃。円の外へ逃げれば回避できる。ボスは専用パターン */
+  if (m.run && (ai.boss || Math.random() < 0.5)) { Colo.telegraph(m, p, best, U.pick(list)); return; }
   var shots = ai.boss ? 2 : 1;
   for (var k = 0; k < shots; k++) {
     var mv = U.pick(list);

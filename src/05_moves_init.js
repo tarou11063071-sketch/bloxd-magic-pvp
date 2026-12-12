@@ -16,6 +16,36 @@
 
 var M = defineMove;
 
+/* build.js が出力時に技表を圧縮した場合の展開関数(src/ のままなら使われない)。
+ *   T = 共通の名前表 { c:分類, k:挙動型, m:モチーフ, b:炸裂パターン, f:追加効果 }
+ *   1行 = [名前, 分類#, ランク, 挙動型#, 威力, 射程, CT, {その他パラメータ}, 追加効果[[種類#,ch,t,v,n,s]] | 0, 演出[m#,v,sp,sc,n,tn,sh,bp#,u], 説明]
+ *   id は 略称_通し番号(01〜) に戻す。展開結果はビルド時に元の定義と完全一致することを検証している */
+function MP(type, pre, T, rows) {
+  var FXK = ['ch', 't', 'v', 'n', 's'], AK = ['v', 'sp', 'sc', 'n', 'tn', 'sh', 'bp', 'u'];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i], q;
+    var d = { id: pre + '_' + (i < 9 ? '0' : '') + (i + 1), name: r[0], type: type, cat: T.c[r[1]], rank: r[2], kind: T.k[r[3]],
+              power: r[4], range: r[5], ct: r[6] };
+    for (q in r[7]) d[q] = r[7][q];
+    if (r[8]) {
+      d.fx = r[8].map(function (f) {
+        var o = { k: T.f[f[0]] };
+        for (var j = 0; j < FXK.length; j++) if (f[j + 1] !== undefined && f[j + 1] !== null) o[FXK[j]] = f[j + 1];
+        return o;
+      });
+    }
+    var a = r[9], st = { m: T.m[a[0]] };
+    for (var j2 = 0; j2 < AK.length; j2++) {
+      var v = a[j2 + 1];
+      if (v === undefined || v === null) continue;
+      st[AK[j2]] = AK[j2] === 'bp' ? T.b[v] : v;
+    }
+    d.animStyle = st;
+    d.desc = r[10];
+    M(d);
+  }
+}
+
 /* ---------------------------------------------------------------------
  * 参照ヘルパー
  * ------------------------------------------------------------------- */

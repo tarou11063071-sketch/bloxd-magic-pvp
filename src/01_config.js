@@ -59,7 +59,7 @@ var CFG = {
 
   /* ---- バトルモード ---- */
   MODE: {
-    /* 大乱闘アリーナ / ランクマッチアリーナ。コロシアムは ARENA(試し撃ち兼用) を使う */
+    /* 大乱闘アリーナ / ランクマッチアリーナ。コロシアムは専用の円形闘技場(COLOSSEUM.POS)、ARENA は練習場 */
     BRAWL:  { x: 140, y: 150, z: 0, r: 22 },
     RANKED: { x: 220, y: 150, z: 0, r: 13 },
     BRAWL_KILL_COIN: 60,
@@ -74,6 +74,16 @@ var CFG = {
   /* ---- コロシアム(ウェーブ連戦 → 3ウェーブごとにボス) ----
    *  ウェーブ n: HP・攻撃力・防御・使用技のランク・獲得コインが上がり続ける。いつでも退出可(稼いだコインと最高ウェーブは保持) */
   COLOSSEUM: {
+    POS: { x: 300, y: 150, z: 0, r: 20 },   // 専用の円形闘技場(砂の床・外壁・3段の観客席・4つの門)
+    STANDS: 3,                 // 観客席の段数
+    INTRO_MS: 1100,            // 魔法陣が出てから敵が出現するまで(ボスは BOSS_INTRO_MS)
+    BOSS_INTRO_MS: 1800,
+    FIRST_PREP_MS: 1500,       // 開始してからWAVE1の召喚が始まるまで
+    TELE_MS: 650,              // 敵の攻撃の予告(赤い円)から命中まで。円の外へ逃げれば回避できる(ボスは BOSS_TELE_MS)
+    BOSS_TELE_MS: 850,
+    TELE_R: 2.2, BOSS_TELE_R: 3.2,
+    BLOCKS: { sand: ['Sand', 'Sandstone', 'Stone'], wall: ['Stone Bricks', 'Bricks', 'Cobblestone', 'Stone'],
+              stand: ['Smooth Stone', 'Stone'], gold: ['Gold Block', 'Yellow Concrete', 'Stone'], glow: ['Glowstone', 'Lantern', 'Gold Block', 'Stone'] },
     BOSS_EVERY: 3,             // このウェーブごとにボス戦
     PREP_MS: 4000,             // ウェーブ間の準備時間
     MAX_MOBS: 6,               // 1ウェーブ同時出現数の上限(Bloxdのモブ負荷対策)
@@ -89,10 +99,11 @@ var CFG = {
   /* ---- 会場座標とコードブロック連携 ----
    *  ロビーに置いたコードブロックの「テレポート先」を、下の座標にすると、その会場のモードが自動で始まる。
    *  (プレイヤーがロビー状態のまま この座標の半径 R ブロック内に現れたら自動検知して開始)
-   *    コロシアム  : x=64  y=151 z=0     (練習場ダミー / ウェーブ連戦 の会場。ARENA中心)
+   *    コロシアム  : x=300 y=151 z=0     (専用の円形闘技場。COLOSSEUM.POS の中心。ウェーブ連戦を即開始)
+   *    (練習場     : x=64  y=151 z=0     ARENA。ダミーに試し撃ち。自動開始はしない)
    *    大乱闘      : x=140 y=151 z=0     (BRAWL中心)
    *    ランクマッチ: x=220 y=151 z=0     (RANKED中心。マッチング待機になり、相手が見つかると会場内の開始位置へ)
-   *  座標を変える時は ARENA / MODE.BRAWL / MODE.RANKED を直せば、ここの値は自動で追従する。 */
+   *  座標を変える時は COLOSSEUM.POS / MODE.BRAWL / MODE.RANKED を直せば、ここの値は自動で追従する。 */
   VENUE: { R: 4, DETECT_MS: 250 },
 
   /* ---- データ保存 ---- */

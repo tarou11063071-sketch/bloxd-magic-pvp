@@ -105,7 +105,9 @@ Mode.joinBrawl = function (P) {
 
 /* ---------------------------------------------------------------------
  * コロシアム: ウェーブ連戦 → ボス戦
- *   P.col = { wave, state:'prep'|'fight', nextAt, mobs:[], earned, spawnFail }
+ *   P.col = { wave, state:'prep'|'intro'|'fight', nextAt, mobs:[], earned, spawnFail, plan:[], cd }
+ *   専用の円形闘技場 CFG.COLOSSEUM.POS で行う(練習場 ARENA とは別)。
+ *   prep(カウントダウン 3-2-1) → intro(出現地点に魔法陣。ボスは赤い警告+収束) → fight → クリア(花火・回復オーラ)
  * ------------------------------------------------------------------- */
 var Colo = {};
 
@@ -162,34 +164,168 @@ Mode.toPractice = function (P) {
 Mode.startColosseum = function (P) {
   if (P.queued || P.mode === 'ranked') { A.fly(P.id, 'ランクマッチ中/待機中は挑戦できません', '#ff9a9a', 1200); return false; }
   if (P.col) { A.fly(P.id, 'すでにコロシアム挑戦中(退出: ロビーへ戻る)', '#aaaaaa', 900); return false; }
-  if (P.mode !== 'colosseum') { Mode.leave(P); Game.toArena(P.id); }
-  var Ar = CFG.ARENA;
+  if (P.mode !== 'colosseum') Mode.leave(P);
+  Game.toColosseum(P.id);
+  var C = CFG.COLOSSEUM.POS;
   Mode.fresh(P);
-  A.setPos(P.id, [Ar.x - 6 + 0.5, Ar.y + 1, Ar.z + 0.5]);
+  A.setPos(P.id, [C.x - 6 + 0.5, C.y + 1, C.z + 0.5]);
   A.stop(P.id);
   Mode.protect(P.id, 2500);
-  P.col = { wave: 1, state: 'prep', nextAt: U.now() + 2500, mobs: [], earned: 0, spawnFail: 0 };
+  P.col = { wave: 1, state: 'prep', nextAt: U.now() + CFG.COLOSSEUM.FIRST_PREP_MS, mobs: [], earned: 0, spawnFail: 0, plan: null, cd: -1 };
   A.fly(P.id, 'コロシアム開始！', '#ffcc88', 1400);
+  Colo.gates();
   A.msg(P.id, '[コロシアム] ウェーブ連戦。' + CFG.COLOSSEUM.BOSS_EVERY + 'ウェーブごとにボス。進むほど敵が強くなりコインも増える。' +
     'いつでも退出OK(稼いだコインと最高W' + P.bestWave + 'はそのまま持ち帰れる): ホットバー7番 / !exit', '#ffcc88');
   return true;
 };
 
-Colo.spawnWave = function (P) {
-  var c = P.col, w = c.wave, comp = Colo.compose(w), Ar = CFG.ARENA, made = [], i;
-  for (i = 0; i < comp.list.length; i++) {
-    var e = comp.list[i], sp = Colo.spec(w, e), ty = TYPE_BY_ID[U.pick(TYPE_IDS)];
+/* ---- 演出 ---- */
+Colo.F = function (type, sc) { var F = Object.create(Vfx.style0(type || 'normal', sc || 1)); F.own = null; return F; };
+Colo.center = function () { var C = CFG.COLOSSEUM.POS; return [C.x + 0.5, C.y, C.z + 0.5]; };
+
+/* 開始時: 4つの門から光の柱 + 中央の魔法陣 */
+Colo.gates = function () {
+  var C = CFG.COLOSSEUM.POS, F = Colo.F('fire', 1.2), c = Colo.center();
+  [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d, i) {
+    var g = [C.x + 0.5 + d[0] * (C.r + 1), C.y, C.z + 0.5 + d[1] * (C.r + 1)];
+    Sched.at(i * 120, function () { Vfx.pillar(F, g, 12, 1.2, 1400, 'shell'); Vfx.flash(F, [g[0], g[1] + 6, g[2]], 1.4, 300); });
+  });
+  Vfx.circle(F, c, 6, 1800, 1.2, 4);
+  Vfx.snd(F, 'charge', c, 1, 0.8);
+};
+
+/* ウェーブの出現計画(位置・タイプ)。intro の魔法陣と実際の出現で同じ物を使う */
+Colo.plan = function (w) {
+  var comp = Colo.compose(w), c = Colo.center(), out = [];
+  for (var i = 0; i < comp.list.length; i++) {
+    var e = comp.list[i], ty = TYPE_BY_ID[U.pick(TYPE_IDS)];
     var ang = U.rand(0, Math.PI * 2), rr = e.role === 'boss' ? 7 : U.rand(6, 10);
+    out.push({ e: e, ty: ty, pos: [c[0] + Math.cos(ang) * rr, c[1] + 1, c[2] + Math.sin(ang) * rr] });
+  }
+  return { comp: comp, list: out };
+};
+
+/* intro: 出現地点ごとに魔法陣。ボスは赤い警告円 + 8方向から光が吸い込まれる + 低音 + 揺れ */
+Colo.intro = function (P) {
+  var c = P.col, w = c.wave, boss = Colo.isBoss(w);
+  c.plan = Colo.plan(w);
+  for (var i = 0; i < c.plan.list.length; i++) {
+    var s = c.plan.list[i], F = Colo.F(s.ty.id, s.e.role === 'boss' ? 1.6 : 1), g = [s.pos[0], s.pos[1] - 1, s.pos[2]];
+    Vfx.circle(F, g, s.e.role === 'boss' ? 3.2 : 1.8, 1500, 2, s.e.role === 'boss' ? 6 : 3);
+    if (s.e.role === 'boss') {
+      Vfx.fallWarn(F, g, 4.5, CFG.COLOSSEUM.BOSS_INTRO_MS);
+      Vfx.converge(F, [g[0], g[1] + 1.5, g[2]], 10, 7, CFG.COLOSSEUM.BOSS_INTRO_MS - 200, 'core');
+      Vfx.snd(F, 'charge', g, 1.2, 0.6);
+      Vfx.shake(g, 0.5);
+    }
+  }
+  c.state = 'intro';
+  c.nextAt = U.now() + (boss ? CFG.COLOSSEUM.BOSS_INTRO_MS : CFG.COLOSSEUM.INTRO_MS);
+  A.fly(P.id, boss ? '⚠ 強大な気配… BOSS接近！' : 'WAVE ' + w + '  敵が召喚される…', boss ? '#ff5050' : '#ffcc88', 1100);
+};
+
+/* 撃破: その場で爆発。ボスは連鎖爆発+揺れ */
+Colo.deathFx = function (m, p) {
+  var F = Colo.F(m.type, m.role === 'boss' ? 1.6 : 1), c = [p[0], p[1] + 1, p[2]];
+  Vfx.impact(F, c, m.role === 'boss' ? 4 : 2.2, { big: m.role === 'boss' ? 1.6 : 1, ground: true });
+  Vfx.burst(F, c, 2.5, 'star', 8);
+  Vfx.snd(F, 'boom', c, 1, 1);
+  if (m.role !== 'boss') return;
+  Vfx.shake(c, 1);
+  for (var i = 1; i <= 4; i++) {
+    (function (i) {
+      Sched.at(i * 220, function () {
+        var q = [c[0] + U.rand(-3, 3), c[1] + U.rand(-0.5, 2), c[2] + U.rand(-3, 3)];
+        Vfx.impact(F, q, 2.5, { big: 1.2 });
+        Vfx.snd(F, 'boom', q, 1, 0.8 + i * 0.08);
+      });
+    })(i);
+  }
+  Sched.at(1000, function () { Vfx.pillar(F, [c[0], c[1] - 1, c[2]], 16, 2, 1500, 'core'); });
+};
+
+/* クリア: 中央から花火 + 回復オーラ + 上がっていく音 */
+Colo.clearFx = function (P, boss) {
+  var c = Colo.center(), pp = A.pos(P.id);
+  for (var i = 0; i < (boss ? 6 : 3); i++) {
+    (function (i) {
+      Sched.at(i * 180, function () {
+        var F = Colo.F(TYPE_IDS[(i * 3 + (P.col ? P.col.wave : 0)) % TYPE_IDS.length], 1.2);
+        var q = [c[0] + U.rand(-8, 8), c[1] + U.rand(8, 13), c[2] + U.rand(-8, 8)];
+        Vfx.bar(F, [q[0], c[1] + 1, q[2]], q, 0.2, 'core', 260, 3);
+        Sched.at(260, function () { Vfx.burst(F, q, 3, 'star', 10); Vfx.flash(F, q, 1.6, 240); Vfx.snd(F, 'cast', q, 0.8, 1 + i * 0.1); });
+      });
+    })(i);
+  }
+  if (pp) Vfx.aura(Colo.F('grass', 1), { owner: P.id, pos: pp });
+  Vfx.snd(Colo.F('normal'), 'heal', pp || c, 1, 1.2);
+};
+
+/* 予告攻撃: 赤い円 → TELE_MS 後に、円の中にいれば命中。ボスは パターン(狙い撃ち/周囲ノヴァ/3連の雨) */
+Colo.telegraph = function (m, p, best, mv) {
+  var CC = CFG.COLOSSEUM, boss = m.ai.boss, tele = boss ? CC.BOSS_TELE_MS : CC.TELE_MS;
+  var F = Vfx.ctx(mv, null), spots = [], R = boss ? CC.BOSS_TELE_R : CC.TELE_R;
+  var tp = A.pos(best.id) || best.center, pat = boss ? U.pick(['aim', 'nova', 'rain']) : 'aim';
+  if (pat === 'aim') spots.push({ c: [tp[0], tp[1], tp[2]], r: R });
+  else if (pat === 'nova') spots.push({ c: [p[0], p[1], p[2]], r: R * 2.2 });
+  else for (var k = 0; k < 3; k++) spots.push({ c: [tp[0] + U.rand(-2.5, 2.5), tp[1], tp[2] + U.rand(-2.5, 2.5)], r: R * 0.85 });
+  if (pat === 'rain') spots[0].c = [tp[0], tp[1], tp[2]];
+  m.atkAt += boss ? 300 : 0;
+  Vfx.flash(F, [p[0], p[1] + 1.6, p[2]], 1, tele);
+  spots.forEach(function (s, i) {
+    var delay = tele + i * 180;
+    Vfx.fallWarn(F, s.c, s.r, delay);
+    Sched.at(delay, function () {
+      if (m.dead || m.gone || !Players[best.id] || !Players[best.id].col) return;
+      Vfx.impact(F, [s.c[0], s.c[1] + 0.5, s.c[2]], s.r, { big: boss ? 1.4 : 1, ground: true });
+      if (boss) Vfx.shake(s.c, 0.6);
+      var now = A.pos(best.id);
+      var dx = now ? now[0] - s.c[0] : 99, dz = now ? now[2] - s.c[2] : 99;
+      if (dx * dx + dz * dz <= (s.r + 0.4) * (s.r + 0.4)) {
+        Combat.hit(m.id, best.id, mv, mv.power * m.ai.powMult * (pat === 'aim' ? 1.15 : 1), { dir: [dx, 0, dz], kb: 5, up: 2, quiet: true });
+      } else if (i === spots.length - 1) {
+        A.fly(best.id, '回避！', '#9fffb0', 500);
+        Colo.dodges = (Colo.dodges || 0) + 1;
+      }
+    }, m.owner);
+  });
+};
+
+/* ボスのHPを数値と棒で表示(0.6秒おき) */
+Colo.bossBar = function (P) {
+  var c = P.col, t = U.now();
+  if (!c || c.state !== 'fight' || t < (c.barAt || 0)) return;
+  for (var i = 0; i < c.mobs.length; i++) {
+    var m = c.mobs[i];
+    if (m.role !== 'boss' || m.dead || m.gone) continue;
+    var r = Math.max(0, m.hp / m.max), n = Math.round(r * 20);
+    if (c.lastBar === n) return;
+    c.lastBar = n; c.barAt = t + 600;
+    A.fly(P.id, 'BOSS ' + new Array(n + 1).join('■') + new Array(21 - n).join('□') + ' ' + Math.ceil(m.hp), r > 0.3 ? '#ff9060' : '#ff3030', 700);
+    return;
+  }
+};
+
+Colo.spawnWave = function (P) {
+  var c = P.col, w = c.wave, pl = c.plan || Colo.plan(w), comp = pl.comp, made = [], i;
+  c.plan = null;
+  for (i = 0; i < pl.list.length; i++) {
+    var s = pl.list[i], e = s.e, sp = Colo.spec(w, e), ty = s.ty;
     var role = e.role === 'boss' ? '【BOSS】' : (e.role === 'elite' ? '精鋭' : '');
     var m = Mobs.spawn({
       kind: e.role === 'boss' ? 'boss' : 'cpu', type: ty.id, owner: P.id, once: true, run: c, role: e.role,
-      pos: [Ar.x + 0.5 + Math.cos(ang) * rr, Ar.y + 1, Ar.z + 0.5 + Math.sin(ang) * rr],
-      hp: sp.hp, stats: sp.stats, reward: sp.reward, ai: sp.ai, label: 'W' + w + ' ' + role + ty.name
+      pos: s.pos, hp: sp.hp, stats: sp.stats, reward: sp.reward, ai: sp.ai, label: 'W' + w + ' ' + role + ty.name
     });
-    if (m.id) made.push(m); else Mobs.drop(m);
+    if (m.id) {
+      made.push(m);
+      var F = Colo.F(ty.id, e.role === 'boss' ? 1.6 : 1), g = [s.pos[0], s.pos[1] - 1, s.pos[2]];
+      Vfx.pillar(F, g, e.role === 'boss' ? 14 : 7, e.role === 'boss' ? 1.8 : 1, 700, 'core');
+      Vfx.impact(F, s.pos, e.role === 'boss' ? 4 : 2, { big: e.role === 'boss' ? 1.5 : 1, ground: true, quiet: e.role !== 'boss' });
+      if (e.role === 'boss') { Vfx.shake(g, 1.2); Vfx.snd(F, 'boom', g, 1.3, 0.6); }
+    } else Mobs.drop(m);
   }
   c.mobs = made;
-  if (!made.length) { c.spawnFail++; c.nextAt = U.now() + 3000; return; }
+  if (!made.length) { c.spawnFail++; c.state = 'prep'; c.nextAt = U.now() + 3000; return; }
   c.spawnFail = 0; c.state = 'fight';
   if (w > P.bestWave) { P.bestWave = w; Store.touch(P); }
   var boss = Colo.isBoss(w);
@@ -202,11 +338,24 @@ Colo.update = function (P) {
   var c = P.col, t = U.now();
   if (!c) return;
   if (c.state === 'prep') {
+    /* 3-2-1 カウントダウン(音程が上がっていく) */
+    var left = Math.ceil((c.nextAt - t) / 1000);
+    if (left >= 1 && left <= 3 && left !== c.cd) {
+      c.cd = left;
+      A.fly(P.id, 'WAVE ' + c.wave + '  ' + left, '#ffe070', 700);
+      A.sound('metal', A.pos(P.id) || Colo.center(), 1, 0.8 + (3 - left) * 0.2);
+    }
     if (t < c.nextAt) return;
     if (c.spawnFail >= 3) { A.msg(P.id, '[コロシアム] 敵を出現できません。退出します', '#ff9a9a'); Game.toLobby(P.id); return; }
+    Colo.intro(P);
+    return;
+  }
+  if (c.state === 'intro') {
+    if (t < c.nextAt) return;
     Colo.spawnWave(P);
     return;
   }
+  Colo.bossBar(P);
   var alive = 0;
   for (var i = 0; i < c.mobs.length; i++) if (!c.mobs[i].gone && !c.mobs[i].dead) alive++;
   if (alive > 0) return;
@@ -218,7 +367,8 @@ Colo.update = function (P) {
     (Colo.isBoss(w + 1) ? ' ★ボス戦' : '') + '。退出するなら 7番/!exit', '#ffe070');
   var mx = A.maxHealth(P.id);
   A.hpChange(P.id, mx * CFG.COLOSSEUM.HEAL_ON_CLEAR, P.id);
-  c.wave = w + 1; c.state = 'prep'; c.nextAt = t + CFG.COLOSSEUM.PREP_MS; c.mobs = [];
+  Colo.clearFx(P, boss);
+  c.wave = w + 1; c.state = 'prep'; c.nextAt = t + CFG.COLOSSEUM.PREP_MS; c.mobs = []; c.cd = -1; c.lastBar = -1;
 };
 
 /* 連戦を終える(退出/死亡/モード変更/離脱の全経路で呼ばれる)。獲得コインは既に加算済みなのでそのまま残る */
@@ -404,7 +554,7 @@ Mode.update = function () {
  *   検知して、その会場のモードを即開始する。
  * ------------------------------------------------------------------- */
 Mode.venues = function () {
-  var Ar = CFG.ARENA, B = CFG.MODE.BRAWL, R = CFG.MODE.RANKED;
+  var Ar = CFG.COLOSSEUM.POS, B = CFG.MODE.BRAWL, R = CFG.MODE.RANKED;
   return [
     { id: 'colosseum', c: [Ar.x, Ar.y + 1, Ar.z], start: function (P) { return Mode.startColosseum(P); } },
     { id: 'brawl',     c: [B.x, B.y + 1, B.z],    start: function (P) { return Mode.joinBrawl(P); } },

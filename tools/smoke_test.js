@@ -984,7 +984,11 @@ function run(code) {
     W.players.p1.hp = 100; W.players.p1.pos = [0.5, 151, 0.5];
     W.players.p1.sel = 6; W.T += 300; c.onPlayerClick('p1', true);            // ホットバー7番: コロシアム
     check(c.__eval('Players.p1.mode') === 'colosseum' && !!c.__eval('Players.p1.col') && c.__eval('Players.p1.col.wave') === 1, tag + 'コロシアムを開始できない');
-    c.__tick(100);
+    var CoP = JSON.parse(c.__eval('JSON.stringify(CFG.COLOSSEUM.POS)'));
+    check(Math.abs(W.players.p1.pos[0] - CoP.x) < CoP.r && Math.abs(CoP.x - 64) > 40, tag + '専用コロシアムに移動しない: ' + W.players.p1.pos);
+    c.__tick(55);
+    check(c.__eval('Players.p1.col.state') === 'intro' && c.__eval('Players.p1.col.plan.list.length') >= 2, tag + '召喚の予兆(intro)が無い: ' + c.__eval('Players.p1.col.state'));
+    c.__tick(45);
     check(c.__eval('Players.p1.col.state') === 'fight' && c.__eval('Players.p1.bestWave') === 1, tag + 'WAVE1が始まらない');
     var w1 = ev('Mobs.list.filter(function(m){return m.once;}).map(function(m){return {t:m.type,hp:m.hp,own:m.owner,ai:!!m.ai,r:m.reward};})');
     check(w1.length >= 2 && w1.every(function (m) { return m.own === 'p1' && m.ai; }), tag + 'W1は複数のCPUが同時に出る: ' + w1.length);
@@ -1001,7 +1005,7 @@ function run(code) {
     check(c.__eval('Players.p1.col.wave') === 2 && c.__eval('Players.p1.col.state') === 'prep' && c.__eval('Mobs.list.filter(function(m){return m.once;}).length') === 0, tag + '次のウェーブへ進まない');
     /* ボス戦(W3)へジャンプして確認 */
     c.__eval('Players.p1.col.wave = 3; Players.p1.col.nextAt = 0;');
-    c.__tick(12);
+    c.__tick(70);
     var bm = ev('Mobs.list.filter(function(m){return m.once;}).map(function(m){return {role:m.role,max:m.max,reward:m.reward,boss:m.ai.boss,label:m.label,kind:m.kind};})');
     check(bm.length >= 1 && bm.filter(function (m) { return m.role === 'boss'; }).length === 1, tag + 'W3でボスが出ない');
     var bb0 = bm.filter(function (m) { return m.role === 'boss'; })[0];
@@ -1030,7 +1034,7 @@ function run(code) {
     /* 他人の敵は第三者を攻撃しない */
     c.onPlayerChat('p1', '!col', 'g');
     var hp2 = W.players.p2.hp;
-    W.players.p2.pos = [CFG_ARENA_X() + 9, 151, 0]; c.__eval('Players.p2.mode = "lobby";');
+    W.players.p2.pos = [CoP.x + 9, 151, 0]; c.__eval('Players.p2.mode = "lobby";');
     c.__tick(200);
     check(W.players.p2.hp === hp2, tag + '敵が無関係なプレイヤーを攻撃した');
     c.onPlayerLeave('p1'); delete W.players.p1; c.__tick(15);
@@ -1040,8 +1044,28 @@ function run(code) {
     W.players.p2.pos = [0.5, 151, 0.5];
     c.__eval('Players.p1.moves = Moves.ids();');
 
+    /* 8-6b. 予告攻撃: 円の中に留まれば命中、外へ逃げれば「回避！」 */
+    c.onPlayerChat('p1', '!col', 'g'); c.__tick(100);
+    c.__eval('Players.p1.col.mobs.forEach(function(m){ m.atkAt = 1e15; });');
+    var tm = 'Players.p1.col.mobs[0]';
+    W.players.p1.hp = 100; var pp0 = W.players.p1.pos.slice();
+    c.__eval('Eng.refresh(); var _m=' + tm + '; Colo.telegraph(_m, A.pos(_m.id), Eng.snap.filter(function(e){return e.id==="p1";})[0], Moves.byId.fir_01);');
+    c.__tick(30);
+    check(W.players.p1.hp < 100, tag + '予告攻撃が円の中で当たらない');
+    W.players.p1.hp = 100; var d0 = c.__eval('Colo.dodges || 0');
+    c.__eval('Eng.refresh(); var _m=' + tm + '; Colo.telegraph(_m, A.pos(_m.id), Eng.snap.filter(function(e){return e.id==="p1";})[0], Moves.byId.fir_01);');
+    W.players.p1.pos = [pp0[0] + 8, pp0[1], pp0[2] + 8];
+    c.__tick(30);
+    check(W.players.p1.hp === 100 && c.__eval('Colo.dodges') === d0 + 1, tag + '予告攻撃を円の外で回避できない');
+    /* 撃破の爆発 → クリア花火 */
+    var imp0 = c.__eval('Vfx.stat.impact');
+    c.__eval('Eng.refresh(); Players.p1.col.mobs.forEach(function(m){ for (var q=0;q<30&&!m.dead;q++) Combat.hit("p1", m.id, Moves.byId.fir_01, 100, {quiet:true,kb:0}); });');
+    c.__tick(20);
+    check(c.__eval('Vfx.stat.impact') > imp0 + 1 && c.__eval('Players.p1.col.state') === 'prep', tag + '撃破/クリアの演出が出ない');
+    c.onPlayerChat('p1', '!exit', 'g'); c.__tick(5);
+
     /* 8-7. コードブロック連携: 会場の座標へテレポートしてきた人を自動検知して開始 */
-    var Vn = JSON.parse(c.__eval('JSON.stringify([CFG.ARENA, CFG.MODE.BRAWL, CFG.MODE.RANKED])'));
+    var Vn = JSON.parse(c.__eval('JSON.stringify([CFG.COLOSSEUM.POS, CFG.MODE.BRAWL, CFG.MODE.RANKED])'));
     c.__eval('Players.p1.cd = {};'); W.players.p1.hp = 100;
     c.__tick(80);
     W.players.p1.pos = [Vn[0].x + 0.5, Vn[0].y + 1, Vn[0].z + 0.5]; c.__tick(30);
@@ -1058,6 +1082,9 @@ function run(code) {
     check(c.__eval('Players.p1.queued') === false && Math.abs(W.players.p1.pos[0]) < 20, tag + '取り消し後にロビーへ戻らない: ' + W.players.p1.pos);
     W.players.p1.pos = [Vn[0].x + 20, Vn[0].y + 1, Vn[0].z]; c.__tick(30);
     check(c.__eval('Players.p1.mode') === 'lobby', tag + '会場の外(橋)で誤検知した');
+    W.players.p1.pos = [64.5, 151, 0.5]; c.__tick(30);
+    check(c.__eval('Players.p1.mode') === 'lobby', tag + '練習場(旧会場)で自動開始した');
+    c.onPlayerChat('p1', '!lobby', 'g'); c.__tick(10);
     W.players.p1.pos = [0.5, 151, 0.5];
     c.__tick(10);
 

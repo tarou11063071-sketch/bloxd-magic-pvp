@@ -2,7 +2,7 @@
  * 特殊・魔法PvP  07_main.js
  *   ゲーム進行 / ロビー・アリーナ自動生成 / ダミー・CPUモブ / Bloxd コールバック
  *
- * ロビー(安全地帯: ダメージ無効) ──橋── コロシアム会場(練習ダミー + ウェーブ連戦)  /  大乱闘アリーナ / ランクアリーナ
+ * ロビー(安全地帯: ダメージ無効) ──橋── 練習場(ダミー)  /  専用コロシアム(円形闘技場) / 大乱闘アリーナ / ランクアリーナ
  * 各会場へは コードブロックのテレポートでも入れる(Mode.venueWatch。座標は CFG.VENUE のコメント参照)
  * ===================================================================== */
 
@@ -21,6 +21,11 @@ Game.ensureInit = function () {
   Game.names.lobby = A.blockOk('Marble') ? 'Marble' : 'Stone';
   Game.names.rim = A.blockOk('Glass') ? 'Glass' : 'Stone';
   Game.names.inner = A.blockOk('Cobblestone') ? 'Cobblestone' : 'Stone';
+  var CB = CFG.COLOSSEUM.BLOCKS;
+  for (var bk in CB) {
+    Game.names[bk] = 'Stone';
+    for (var bi = 0; bi < CB[bk].length; bi++) if (A.blockOk(CB[bk][bi])) { Game.names[bk] = CB[bk][bi]; break; }
+  }
   Dbg.log('[Game] init v' + CFG.VERSION + ' meshMode=' + Mesh.mode + ' moves=' + Moves.list.length);
 };
 
@@ -72,7 +77,16 @@ Game.toArena = function (id) {
   Game.resetStatus(id);
   A.setPos(id, [Ar.x - Ar.r + 4, Ar.y + 1, Ar.z + 0.5 + U.rand(-1.5, 1.5)]);
   A.stop(id);
-  A.fly(id, 'コロシアム会場(練習場)  ダミーに技を試そう', '#ffcc88', 900);
+  A.fly(id, '練習場  ダミーに技を試そう', '#ffcc88', 900);
+};
+
+/* 専用コロシアム(円形闘技場)の西門の前へ */
+Game.toColosseum = function (id) {
+  var C = CFG.COLOSSEUM.POS;
+  if (Players[id] && Players[id].mode !== 'colosseum') Mode.set(Players[id], 'colosseum');
+  Game.resetStatus(id);
+  A.setPos(id, [C.x - C.r + 4.5, C.y + 1, C.z + 0.5]);
+  A.stop(id);
 };
 
 Game.toggleZone = function (id) {
@@ -137,6 +151,7 @@ Game.queueBuild = function () {
   Game._discJobs(Rk.x, Rk.y - 1, Rk.z, Rk.r, N.floor);
   Game._discJobs(Rk.x, Rk.y - 1, Rk.z, 4, N.inner);
   Game._ringJobs(Rk.x, Rk.y, Rk.z, Rk.r, 4, N.rim);
+  Game.coloJobs(N);
   /* 遮蔽物の柱 */
   for (var i = 0; i < 6; i++) {
     (function (i) {
@@ -157,6 +172,37 @@ Game.queueBuild = function () {
   Game.verifyAt = 0;
 };
 
+/* 専用コロシアム: 砂の床 + 中央の紋章(10タイプ色の輪・金の円) + 外壁 + 階段状の観客席 + 東西南北の門と柱 + かがり火 */
+Game.coloJobs = function (N) {
+  var C = CFG.COLOSSEUM.POS, S = CFG.COLOSSEUM.STANDS, x = C.x, y = C.y, z = C.z, r = C.r, i;
+  var gate = function (gx, gz) { return (Math.abs(gz - z) <= 2 && Math.abs(gx - x) > r - 3) || (Math.abs(gx - x) <= 2 && Math.abs(gz - z) > r - 3); };
+  Game._discJobs(x, y - 2, z, r + S + 1, N.floor);
+  Game._discJobs(x, y - 1, z, r, N.sand);
+  Game._discJobs(x, y - 1, z, 3, N.gold);
+  Game._ringJobs(x, y - 1, z, 7, 1, N.wall);
+  for (i = 0; i < TYPES.length; i++) {
+    (function (i) {
+      var a = i / TYPES.length * Math.PI * 2, tx = Math.round(x + Math.cos(a) * 5), tz = Math.round(z + Math.sin(a) * 5);
+      Game.queue.push(function () { A.rect(tx, y - 1, tz, tx, y - 1, tz, Fx.blk(TYPES[i].id)); });
+    })(i);
+  }
+  /* 外壁(門の所は空ける) と 観客席(外へ行くほど高い) */
+  Game._ringJobs(x, y, z, r, 3, N.wall, gate);
+  for (var s = 1; s <= S; s++) Game._ringJobs(x, y, z, r + s, 3 + s, s % 2 ? N.stand : N.wall, gate);
+  Game._ringJobs(x, y + 3 + S, z, r + S, 1, N.glow, function (gx, gz) { return gate(gx, gz) || (Math.round((gx + gz) * 7) % 5 !== 0); });
+  /* 4つの門: 両脇の高い柱 + まぐさ(金) */
+  [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) {
+    var gx = x + d[0] * (r + 1), gz = z + d[1] * (r + 1), ox = d[1] * 3, oz = d[0] * 3;
+    Game.queue.push(function () {
+      A.rect(gx + ox, y, gz + oz, gx + ox, y + 6, gz + oz, N.pillar);
+      A.rect(gx - ox, y, gz - oz, gx - ox, y + 6, gz - oz, N.pillar);
+      A.rect(gx - ox, y + 6, gz - oz, gx + ox, y + 6, gz + oz, N.gold);
+      A.rect(gx + ox, y + 7, gz + oz, gx + ox, y + 7, gz + oz, N.glow);
+      A.rect(gx - ox, y + 7, gz - oz, gx - ox, y + 7, gz - oz, N.glow);
+    });
+  });
+};
+
 Game.buildStep = function () {
   var t = U.now(), n;
   if (Game.building) {
@@ -170,7 +216,8 @@ Game.buildStep = function () {
   }
   if (!Game.built && Game.verifyAt && t >= Game.verifyAt) {
     var L = CFG.LOBBY, Ar = CFG.ARENA;
-    var ok = A.block(L.x, L.y - 1, L.z) !== 'Air' && A.block(Ar.x, Ar.y - 1, Ar.z) !== 'Air';
+    var Co = CFG.COLOSSEUM.POS;
+    var ok = A.block(L.x, L.y - 1, L.z) !== 'Air' && A.block(Ar.x, Ar.y - 1, Ar.z) !== 'Air' && A.block(Co.x, Co.y - 1, Co.z) !== 'Air';
     if (ok) {
       Game.built = true;
       Dbg.log('[Game] ロビー/アリーナ生成完了');
