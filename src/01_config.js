@@ -112,10 +112,33 @@ var CFG = {
     HARD: 380,           // これ以上は古い低優先度から強制削除
     MAX_RENDER: 100,     // 描画上限(近くにあるメッシュ数の目安)
     HIDE_DIST: 40,       // この距離外は生成しない/エンジン側でも非表示指定
+    THIN_TO: 280,        // SOFT超過時、装飾(破片)をこの数まで間引く(コア演出 prio2 は残す)
     DEFAULT_TTL: 2000,   // 既定の強制寿命(ms)
     MAX_TTL: 9000,       // どんな指定でもこれ以上は生きない
     BLOCK_MAX: 110,      // ブロック代替描画時の最大数
-    SPAWN_PER_TICK: 14   // 装飾メッシュの1tick生成予算
+    SPAWN_PER_TICK: 30   // 装飾メッシュの1tick生成予算
+  },
+
+  /* ---- 演出エンジン(Anim: 04_move_engine.js / Vfx: 04b_vfx.js) ----
+   * 全技は 3段階: ①発動・予備動作(PRECAST / SSは SS_CHARGE) ②展開・飛翔 ③命中・炸裂。
+   * 実際のダメージ判定は ②の開始時に行う(予備動作中に向きを変えれば照準も追従)。 */
+  FX: {
+    PRECAST: { C: 90, B: 120, A: 160, S: 200, SS: 1000 },   // ①の長さ(ms)。SSは低音チャージ1秒
+    PRECAST_SUPPORT: 0,          // 補助魔法(バリア/ワープ/バフ/回復/拘束/召喚)は即時(SSを除く)
+    ULT_SCALE: 2.5,              // SS の解放演出は通常技の2.5倍スケール
+    MAX_TRACKS: 340,             // 補間アニメーションの同時トラック数上限
+    XFORM_PER_TICK: 140,         // 1tickに動かすパーツ数の目安。超えたら装飾/外殻を間引いて交互に更新(コアは毎tick)
+    BLOCK_ANIM_EVERY: 2,         // ブロック代替描画時は2tickに1回だけ動かす(setBlock負荷対策)
+    SEG_MIN: 1.3,                // これ以上細長いパーツはブロック代替時に複数セルで描く
+    SEG_MAX: 3,                  // 1パーツあたりの最大セル数(ブロック代替時)
+    BLOCK_CELLS: 150,            // ブロック代替描画で同時に使うセル数の上限(超えたら1パーツ1セル)
+    BLOCK_QUALITY: 0.45,         // ブロック代替時の粒子数倍率
+    LIGHT_QUALITY: 0.5,          // 軽量化モード時の粒子数倍率
+    SHAKE_R: 12,                 // カメラ揺れを届ける半径
+    /* 実在が確認できていないエンティティ変形API(有れば使う・無ければ位置だけ動かす) */
+    ENT_ROT: ['setEntityRotation', 'setEntityHeading'],
+    ENT_SCALE: ['setEntityScale', 'setEntityMeshScale'],
+    SHAKE_API: ['shakeCamera', 'setCameraShake']
   },
 
   /* ---- 技エンジン(04_move_engine.js) ---- */
@@ -146,13 +169,18 @@ var CFG = {
   },
   MOB: { dummy: ['Pig', 'Cow'], cpu: ['Zombie', 'Draugr Zombie'], boss: ['Draugr Zombie', 'Zombie'] },
   EFFECT: { speed: 'Speed', slow: 'Slowness', jump: 'Jump Boost', regen: 'Regeneration' },
+  /* 効果音。確認済みの名前は hitHurt(公式ドキュメントの例) と rpgMetalClick(はがね用)。
+   * 音色の差は pitch(rate) と音量で付ける(タイプ別の基準ピッチは TYPES[].fx.pitch)。 */
   SOUND: {
-    hit:   ['hitHurt'],
-    heavy: ['hitHurt'],
-    cast:  ['hitHurt'],
-    dash:  ['hitHurt'],
-    ice:   ['hitHurt'],
-    heal:  ['hitHurt']
+    hit:    ['hitHurt'],
+    heavy:  ['hitHurt'],
+    cast:   ['hitHurt'],
+    dash:   ['hitHurt'],
+    ice:    ['hitHurt'],
+    heal:   ['hitHurt'],
+    metal:  ['rpgMetalClick', 'hitHurt'],
+    charge: ['hitHurt'],
+    boom:   ['hitHurt']
   }
 };
 
@@ -232,7 +260,30 @@ var V = {
     var c = Math.cos(ang), s = Math.sin(ang);
     return [d[0] * c + d[2] * s, d[1], -d[0] * s + d[2] * c];
   },
-  floor: function (a) { return [Math.floor(a[0]), Math.floor(a[1]), Math.floor(a[2])]; }
+  floor: function (a) { return [Math.floor(a[0]), Math.floor(a[1]), Math.floor(a[2])]; },
+  cross: function (a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; },
+  /* 回転 [rx(ピッチ), ry(ヨー), rz(ロール)] を R = Ry·Rx·Rz としてローカルベクトルに掛ける */
+  rot: function (v, r) {
+    var x = v[0], y = v[1], z = v[2], c, s, t;
+    if (r[2]) { c = Math.cos(r[2]); s = Math.sin(r[2]); t = x * c - y * s; y = x * s + y * c; x = t; }
+    if (r[0]) { c = Math.cos(r[0]); s = Math.sin(r[0]); t = y * c - z * s; z = y * s + z * c; y = t; }
+    if (r[1]) { c = Math.cos(r[1]); s = Math.sin(r[1]); t = x * c + z * s; z = -x * s + z * c; x = t; }
+    return [x, y, z];
+  },
+  /* ローカルX軸を ax、ローカルY軸を ay(おおよそ) に向ける回転 [rx,ry,rz] */
+  euler: function (ax, ay) {
+    var x = V.norm(ax), z = V.norm(V.cross(x, ay || [0, 1, 0]));
+    if (V.len(z) < 1e-6 || isNaN(z[0])) z = V.norm(V.cross(x, [0, 0, 1]));
+    var y = V.cross(z, x);
+    return [Math.asin(U.clamp(-z[1], -1, 1)), Math.atan2(z[0], z[2]), Math.atan2(x[1], y[1])];
+  },
+  /* 視線 d から 前(f)・右(r)・上(u) の直交基底 */
+  basis: function (d) {
+    var f = V.norm(d), r = V.cross(f, [0, 1, 0]);
+    if (V.len(r) < 1e-4) r = [1, 0, 0];
+    r = V.norm(r);
+    return { f: f, r: r, u: V.cross(r, f) };
+  }
 };
 
 /* ---------------------------------------------------------------------
@@ -458,10 +509,33 @@ A.shopInfo = function (id, text) {
  * 無い環境では自動的にブロック代替描画になる。専用APIが分かったらこの1関数だけ差し替える。 */
 A.createMesh = function (spec) {
   if (!A.has('createEntity')) return null;
+  var s = spec.scl || [spec.size, spec.size, spec.size];
   return api.createEntity(spec.pos, {
-    mesh: 'BloxdBlock', blockName: spec.block, scale: spec.size,
+    mesh: 'BloxdBlock', blockName: spec.block, scale: s[0],
+    width: s[0], height: s[1], depth: s[2], rotation: spec.rot || [0, 0, 0],
+    emissiveColor: spec.e || null, diffuseColor: spec.d || null,
     physics: false, hideDist: CFG.MESH.HIDE_DIST
   });
+};
+
+/* メッシュの回転/拡縮(API名が未確認なので候補を順に試し、無ければ何もしない=位置だけ動く) */
+var _meshApi = { rot: undefined, scl: undefined };
+A._firstApi = function (list) {
+  for (var i = 0; i < list.length; i++) if (A.has(list[i])) return list[i];
+  return null;
+};
+A.meshXform = function (id, rot, scl) {
+  if (_meshApi.rot === undefined) { _meshApi.rot = A._firstApi(CFG.FX.ENT_ROT); _meshApi.scl = A._firstApi(CFG.FX.ENT_SCALE); }
+  if (rot && _meshApi.rot) { try { api[_meshApi.rot](id, rot[0], rot[1], rot[2]); } catch (e) { Dbg.fail(_meshApi.rot); _meshApi.rot = null; } }
+  if (scl && _meshApi.scl) { try { api[_meshApi.scl](id, scl[0], scl[1], scl[2]); } catch (e2) { Dbg.fail(_meshApi.scl); _meshApi.scl = null; } }
+};
+
+/* カメラ揺れ(API が有れば)。無い環境では何もしない(演出側で地面の衝撃波を厚くして補う) */
+var _shakeApi;
+A.shake = function (id, power, ms) {
+  if (_shakeApi === undefined) _shakeApi = A._firstApi(CFG.FX.SHAKE_API);
+  if (!_shakeApi) return false;
+  try { api[_shakeApi](id, power, ms); return true; } catch (e) { Dbg.fail(_shakeApi); _shakeApi = null; return false; }
 };
 
 /* ---- 入室時の初期化(インベントリ全削除 / サバイバル+アドベンチャー) ---- */

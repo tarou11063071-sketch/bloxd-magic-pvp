@@ -1,16 +1,18 @@
 /* =====================================================================
  * smoke_test.js — ビルド成果物をモックの Bloxd api 上で実際に動かして検証する
  *
- *  1. データ検証   相性表(仕様と一致/無効なし) / 50技の内訳 / ランクCT範囲 / 威力・範囲の定義
+ *  1. データ検証   相性表(仕様と一致/無効なし) / 500技の内訳 / ランクCT範囲 / 威力・範囲の定義
  *  2. 全技の発動   全500技を発射(ダミー/PvP相手に命中) → 実行時エラーが0であること
  *  3. UI           全メニュー画面の遷移・ステータス振り(合計500固定)・編成
  *  4. メッシュ     大量生成しても400/380を超えない・TTLで全消滅・deleteEntityの漏れ無し
  *  5. 耐障害       api が全部例外を投げても/存在しなくても落ちない
  *  6. 2モード      メッシュ: entity(createEntity有り) と block(無し) の両方
+ *     演出(VFX)    animStyle 整合・使い回し無し・12モチーフ / ①予備動作(SS1秒)②展開③炸裂 / 毎tick補間・逆回転2重キューブ・残像 /
+ *                   ヒット表示と2層SE・連続ヒットのピッチ上昇 / 大量同時発動での上限・コア保護・全消滅
  *  7. ショップ(B)  Shop API 経由の配分・編成・タイプ変更・ロビー限定ゲート
  *  8. 新機能       入室時のインベントリ全削除 / ガチャ3種(排出カテゴリ・ランク確率・10連保証・重複) /
  *                   技レベル(威力・CT・効果時間) / データ保存(再入室で復元・改ざん耐性) /
- *                   ランクマッチ(1vs1・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルでコイン) / CPU戦(報酬・CPU攻撃)
+ *                   ランクマッチ(1vs1・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルでコイン) / コロシアム(ウェーブ・ボス・退出)
  * ===================================================================== */
 'use strict';
 var vm = require('vm');
@@ -37,7 +39,7 @@ var SPEC_CHART = {
 function makeWorld(opts) {
   var W = {
     T: 1000000, players: {}, ents: {}, nextEnt: 1, blocks: {}, calls: {}, msgs: [],
-    items: {}, shop: {}, meshCreated: 0, meshDeleted: 0, maxEnts: 0, setBlockCalls: 0,
+    items: {}, shop: {}, meshCreated: 0, meshDeleted: 0, maxEnts: 0, setBlockCalls: 0, sounds: [], xform: { rot: 0, scl: 0, shake: 0 },
     badItems: opts.badItems || {}
   };
   function key(x, y, z) { return Math.floor(x) + ',' + Math.floor(y) + ',' + Math.floor(z); }
@@ -68,7 +70,10 @@ function makeWorld(opts) {
     sendMessage: function (id, t) { W.msgs.push(t); },
     broadcastMessage: function (t) { W.msgs.push(t); },
     sendFlyingMiddleMessage: function (id, arr, dist) { if (!Array.isArray(arr) || typeof dist !== 'number') throw new Error('flying msg 形式'); W.msgs.push(arr[0].str); },
-    broadcastSound: function (n, v, r, pos) { if (pos !== undefined && !(pos && pos.playerIdOrPos)) throw new Error('posSettings は {playerIdOrPos} 形式'); },
+    broadcastSound: function (n, v, r, pos) {
+      if (pos !== undefined && !(pos && pos.playerIdOrPos)) throw new Error('posSettings は {playerIdOrPos} 形式');
+      W.sounds.push({ n: n, v: v, r: r, t: W.T }); if (W.sounds.length > 400) W.sounds.shift();
+    },
     getEntityName: function (id) { return 'P' + id; },
     getBlock: function (x, y, z) { return W.blocks[key(x, y, z)] || 'Air'; },
     setBlock: function (x, y, z, n) { W.setBlockCalls++; if (n === 'Air') delete W.blocks[key(x, y, z)]; else W.blocks[key(x, y, z)] = n; },
@@ -97,6 +102,10 @@ function makeWorld(opts) {
     }
   };
   if (opts.entityMesh) {
+    /* ドキュメント未確認の変形/揺れAPI(有る環境を想定して記録だけする) */
+    impl.setEntityRotation = function (id, x, y, z) { if (![x, y, z].every(isFinite)) throw new Error('rot NaN'); W.xform.rot++; };
+    impl.setEntityScale = function (id, x, y, z) { if (![x, y, z].every(isFinite)) throw new Error('scl NaN'); W.xform.scl++; };
+    impl.shakeCamera = function (id, p, ms) { W.xform.shake++; };
     impl.createEntity = function (pos, o) {
       var id = 'e' + (W.nextEnt++);
       W.ents[id] = { pos: pos.slice(), hp: 1, mesh: true, o: o };
@@ -299,6 +308,7 @@ function run(code) {
 
     /* --- ダメージ計算: タイプ一致×相性 --- */
     W.players.p1.pos = [CFG_ARENA_X() - 6, 151, 0.5]; W.players.p1.hp = 100;
+    c.__eval('Eng.purge("p1");');   // 技ループの残り(使い魔・陣)を片付けてから
     c.__tick(420);   // 倒れたダミーの復活を待つ
     c.__eval('Mobs.list.forEach(function(m){m.hp=m.max;});');
     check(c.__eval('Mobs.list.filter(function(m){return m.dead;}).length') === 0, tag + 'ダミーが復活しない');
@@ -391,6 +401,151 @@ function run(code) {
     c.__tick(200);
     check(c.__eval('Status.isBound("' + m0 + '")') === false, tag + '拘束が解除されない');
 
+    /* --- 6. 演出(VFX): 3段階フェーズ・12モチーフ・補間アニメ・ヒット手応え・メッシュ上限 --- */
+    function ev(expr) { return JSON.parse(c.__eval('JSON.stringify(' + expr + ')')); }
+    if (mode.name === 'entity') {
+      /* 6-1. 全500技に animStyle。モチーフと kind の整合 / タイプ内で完全な使い回し無し / 12モチーフ全使用 */
+      var sty = ev('Moves.list.map(function(m){var a=m.animStyle;return {id:m.id,t:m.type,k:m.kind,r:m.rank,n:m.name,a:a};})');
+      check(sty.length === 500 && sty.every(function (x) { return x.a && x.a.m && x.a.v; }), '全500技に animStyle が無い');
+      var bad = ev('Moves.list.filter(function(m){return Vfx.check(m).length>0;}).map(function(m){return m.id+":"+Vfx.check(m).join("/");})');
+      check(bad.length === 0, 'animStyle の不整合: ' + bad.slice(0, 5).join(', '));
+      var sig = {}, dupSig = [], motifs = {}, vars = {};
+      sty.forEach(function (x) {
+        var a = x.a, k = x.t + '|' + [a.m, a.v, a.sp || 1, a.sc || 1, a.n, a.tn || 0, a.bp].join(',');
+        if (sig[k]) dupSig.push(sig[k] + '=' + x.id); sig[k] = x.id;
+        motifs[a.m] = (motifs[a.m] || 0) + 1; vars[a.m + '.' + a.v] = 1;
+      });
+      check(dupSig.length === 0, '同じタイプ内で演出が完全に使い回されている: ' + dupSig.slice(0, 5).join(', '));
+      var M12 = ['slash', 'rush', 'impact', 'beam', 'orb', 'multi', 'fall', 'breath', 'field', 'bind', 'summon', 'ultimate'];
+      check(M12.every(function (m) { return motifs[m] > 0; }) && Object.keys(c.__eval('VFX_MOTIFS')).length === 12, '12モチーフ全てが使われていない: ' + JSON.stringify(motifs));
+      check(Object.keys(vars).length >= 70, 'バリエーションが少ない: ' + Object.keys(vars).length);
+      check(sty.filter(function (x) { return x.r === 'SS'; }).every(function (x) { return x.a.u === 1; }), 'SSに u(アルティメット) が無い');
+      function styleOf(nm, ty) { return sty.filter(function (x) { return x.n === nm && (!ty || x.t === ty); })[0].a; }
+      var hi = styleOf('ひのこ'), ka = styleOf('かえんほうしゃ'), dm = styleOf('だいもんじ'), fk = styleOf('ふんか');
+      check(hi.m === 'multi' && (hi.sc || 1) < 1, 'ひのこ = 小粒連射 ' + JSON.stringify(hi));
+      check(ka.m === 'breath' && ka.v === 'flame', 'かえんほうしゃ = 直線炎流(ブレス) ' + JSON.stringify(ka));
+      check(dm.bp === 'dai', 'だいもんじ = 大の字爆発 ' + JSON.stringify(dm));
+      check(fk.m === 'fall' && fk.v === 'erupt', 'ふんか = 頭上噴火 ' + JSON.stringify(fk));
+      check(styleOf('ぜったいれいど').v === 'zero' && styleOf('ギガメテオ').v === 'meteor' && styleOf('エクスカリバー').v === 'sword' && styleOf('デスストライク').v === 'scythe', '一撃必殺4種の専用演出');
+      /* タイプ別の芯/外殻/質感/ピッチ */
+      var tfx = ev('TYPES.map(function(t){return t.fx;})');
+      check(tfx.every(function (f) { return f && f.core && f.shell && f.mote && f.pitch > 0 && f.cb.length && f.sb.length; }), 'タイプ別の演出設計(fx) が欠けている');
+      check(new Set(tfx.map(function (f) { return f.mote; })).size === 10, 'タイプごとに粒子の質感が違わない');
+    }
+
+    /* 6-2. 3段階フェーズ: ①予備動作(SSは約1秒)→②展開→③炸裂。予備動作中は判定が出ない */
+    c.__eval('Eng.purge("p1"); Mesh.clearAll(); Players.p1.cd={}; Players.p1.type="fire";');
+    var hm = homes[1];
+    W.players.p1.pos = [hm[0] - 16, hm[1], hm[2]]; W.players.p1.dir = [1, 0, 0]; W.players.p1.hp = 100;
+    W.players.p2.pos = [hm[0] - 1, hm[1], hm[2] + 12];
+    c.__eval('Mobs.list.forEach(function(m){m.hp=m.max;}); Loadout.equip(Players.p1,0,"fir_40");');      // エターナルフレア(SS)
+    var st0 = ev('Vfx.stat');
+    W.players.p1.sel = 0; W.T += 300; c.onPlayerClick('p1', true);
+    c.__tick(1);
+    check(ev('Vfx.stat').charge === st0.charge + 1, tag + '①予備動作の演出が出ない');
+    check(c.__eval('Proj.list.length') === 0, tag + 'SSの1秒チャージ中に弾が出ている');
+    var chargeParts = c.__eval('Mesh.h.length');
+    check(chargeParts >= 12, tag + 'SSチャージ演出が少ない: ' + chargeParts);
+    c.__tick(18);     // 約0.6秒: まだチャージ中
+    check(c.__eval('Proj.list.length') === 0, tag + 'SSが1秒より早く発射された');
+    c.__tick(14);     // 1秒経過 → 発射
+    check(c.__eval('Proj.list.length') === 1 && c.__eval('!!Proj.list[0].vis && Proj.list[0].vis.parts.length >= 2'), tag + '②弾が2重キューブで出ない');
+    /* 弾の補間アニメ: 毎tick 位置・回転が変わる + 2tickおきの残像 */
+    var pv0 = ev('Proj.list[0].vis.parts.map(function(q){return {p:q.h.pos,r:q.h.rot};})');
+    var tr0 = c.__eval('Anim.stat.added');
+    c.__tick(4);
+    if (c.__eval('Proj.list.length') === 1) {
+      var pv1 = ev('Proj.list[0].vis.parts.map(function(q){return {p:q.h.pos,r:q.h.rot};})');
+      check(pv1[0].p[0] !== pv0[0].p[0] && pv1[0].r[1] !== pv0[0].r[1], tag + '弾の位置/回転が補間されていない');
+      check(Math.sign(pv1[0].r[1] - pv0[0].r[1]) !== Math.sign(pv1[1].r[1] - pv0[1].r[1]), tag + '内外のキューブが逆回転していない');
+      check(c.__eval('Anim.stat.added') - tr0 >= 2, tag + '残像トレイルが出ない');
+    }
+    c.__tick(40);
+    check(ev('Vfx.stat').impact > st0.impact, tag + '③着弾の炸裂演出が出ない');
+
+    /* 6-3. 全モチーフを1技ずつ: 箱1個ではなく多数のパーツが補間アニメで動く */
+    var reps = ev('(function(){var o={},r=[];Moves.list.forEach(function(m){var k=m.animStyle.m;if(!o[k]&&m.cat!=="support"||(!o[k]&&["field","bind","summon"].indexOf(k)>=0)){o[k]=1;r.push(m.id);}});return r;})()');
+    check(reps.length === 12, tag + '12モチーフの代表技が揃わない: ' + reps.length);
+    reps.forEach(function (mid) {
+      c.__eval('Eng.purge("p1"); Mesh.clearAll(); Anim.list.length=0; Mobs.list.forEach(function(m){m.hp=m.max;});');
+      var h0 = homes[2];
+      W.players.p1.pos = [h0[0] - 5, h0[1], h0[2]]; W.players.p1.dir = [1, 0, 0]; W.players.p1.hp = 100;
+      c.__eval('Players.p1.type = Moves.byId["' + mid + '"].type; Loadout.equip(Players.p1,0,"' + mid + '"); Players.p1.cd={};');
+      var s0 = ev('Mesh.stat'), a0 = c.__eval('Anim.stat.added'), v0 = ev('Vfx.stat');
+      W.T += 300; c.onPlayerClick('p1', true);
+      var moved = 0, sample = null, peak = 0;
+      for (var k = 0; k < 45; k++) {
+        c.__tick(1);
+        peak = Math.max(peak, c.__eval('Mesh.h.length'));
+        if (k === 6) sample = ev('Anim.list.slice(0,20).map(function(t){return t.h.pos.concat(t.h.scl);})');
+        if (k === 8 && sample) {
+          var now = ev('Anim.list.slice(0,20).map(function(t){return t.h.pos.concat(t.h.scl);})');
+          for (var q = 0; q < Math.min(now.length, sample.length); q++) if (JSON.stringify(now[q]) !== JSON.stringify(sample[q])) moved++;
+        }
+      }
+      var s1 = ev('Mesh.stat'), v1 = ev('Vfx.stat'), parts = s1.spawned - s0.spawned, tracks = c.__eval('Anim.stat.added') - a0;
+      var need = mode.name === 'entity' ? 25 : 8;
+      check(parts >= need, tag + mid + ' の演出パーツが少ない(箱が数個だけ): ' + parts);
+      check(tracks >= (mode.name === 'entity' ? 15 : 5), tag + mid + ' の補間アニメが少ない: ' + tracks);
+      check(moved >= 1, tag + mid + ' のパーツが毎tick動いていない');
+      check(v1.charge > v0.charge && v1.main > v0.main, tag + mid + ' の①予備動作/②展開が欠けている ' + JSON.stringify([v0, v1, W.msgs.slice(-3)]));
+      check(peak <= (mode.name === 'entity' ? 380 : 110), tag + mid + ' でメッシュ上限超過 ' + peak);
+    });
+    if (mode.name === 'entity') {
+      check(W.xform.rot > 50 && W.xform.scl > 20, tag + '回転/拡縮がエンティティに反映されない rot=' + W.xform.rot + ' scl=' + W.xform.scl);
+      var eo = Object.keys(W.ents).map(function (k) { return W.ents[k]; }).filter(function (e) { return e.mesh; })[0];
+      var anyMesh = c.__eval('Mesh.h.length') > 0 ? eo : null;
+      if (anyMesh) check(anyMesh.o.emissiveColor && anyMesh.o.diffuseColor && anyMesh.o.width > 0 && anyMesh.o.depth > 0, tag + 'メッシュに 芯/外殻カラー・寸法 が渡っていない');
+    } else {
+      /* ブロック代替: 細長いパーツは長軸に沿って複数セルで描く */
+      var segCells = c.__eval('(function(){var h=Mesh.spawn({pos:[' + (hm[0] - 3) + ',' + (hm[1] + 3) + ',' + hm[2] + '],block:"Stone",scl:[3,0.1,0.1],ttl:500,prio:2});var n=h?h.cells.length:0;Mesh.remove(h);return n;})()');
+      check(segCells >= 2, tag + '細長いパーツが1セルでしか描かれない: ' + segCells);
+    }
+
+    /* 6-4. ヒット手応え: ダメージ数値 + ばつぐん! + タイプ一致 + 2層ヒット音(低音+高音) + 連続ヒットでピッチ上昇 */
+    c.__eval('Eng.purge("p1"); Mesh.clearAll(); Players.p1.type="fire"; Players.p1.cd={}; Mobs.list.forEach(function(m){m.hp=m.max;});');
+    var gIdx = ev('Mobs.list.map(function(m){return m.type;})').indexOf('grass');
+    var gh = homes[gIdx], gid = c.__eval('Mobs.list[' + gIdx + '].id');
+    W.players.p1.pos = [gh[0] - 2.5, gh[1], gh[2]]; W.players.p1.dir = [1, 0, 0];
+    W.sounds.length = 0; W.msgs.length = 0;
+    c.__eval('Msg._last = {}; Combat.hit("p1", "' + gid + '", Moves.byId.fir_02, 60, {});');
+    var lastMsg = W.msgs.filter(function (m) { return String(m).indexOf('-') >= 0; }).pop() || '';
+    check(/ばつぐん！/.test(lastMsg) && /タイプ一致/.test(lastMsg) && /-\d+/.test(lastMsg), tag + 'ヒット表示(数値/ばつぐん/タイプ一致): ' + lastMsg);
+    var low = W.sounds.filter(function (x) { return x.r < 0.7; }).length, high = W.sounds.filter(function (x) { return x.r > 1; }).length;
+    check(low >= 1 && high >= 1, tag + '2層ヒット音(低音+高音)が鳴らない ' + JSON.stringify(W.sounds.slice(0, 6)));
+    W.sounds.length = 0;
+    c.__eval('Vfx._combo = {};');
+    var ks = [0, 1, 2].map(function () { var k = c.__eval('Vfx.hitSnd(Vfx.style(Moves.byId.fir_02), [0,151,0], "p1")'); W.T += 120; return k; });
+    var hr = W.sounds.filter(function (x) { return x.r > 0.9; }).map(function (x) { return x.r; });
+    check(ks.join() === '0,1,2' && hr.length === 3 && hr[0] < hr[1] && hr[1] < hr[2] && Math.abs(hr[1] / hr[0] - 1.15) < 0.01 && Math.abs(hr[2] / hr[0] - 1.3) < 0.01, tag + '連続ヒット音のピッチが 1.0→1.15→1.3 で上がらない ' + JSON.stringify(hr));
+
+    /* 6-5. 鉄壁のメッシュ上限: SS技を大量同時発動しても 400 を超えず、間引きはコアを消さず、最後は全消滅 */
+    c.__eval('Eng.purge("p1"); Mesh.clearAll(); Mesh.thinCore = 0; (function(){var t=Mesh.thin;Mesh.thin=function(){var r=Mesh.remove;Mesh.remove=function(h){if(h.prio>=2)Mesh.thinCore++;r(h);};try{t();}finally{Mesh.remove=r;}};})();');
+    var heavy = ev('Moves.list.filter(function(m){return m.rank==="SS"||m.rank==="S";}).map(function(m){return m.id;})');
+    var maxH = 0, lightSeen = false;
+    W.players.p1.pos = [hm[0] - 6, hm[1], hm[2]];
+    for (var hi2 = 0; hi2 < (mode.name === 'entity' ? 60 : 24); hi2++) {
+      var hid = heavy[(hi2 * 7) % heavy.length];
+      c.__eval('Players.p1.type = Moves.byId["' + hid + '"].type; Loadout.equip(Players.p1,0,"' + hid + '"); Players.p1.cd={}; Status.clear("p1");');
+      W.players.p1.hp = 100; W.T += 120; c.onPlayerClick('p1', true);
+      c.__tick(3);
+      maxH = Math.max(maxH, c.__eval('Mesh.h.length'));
+      if (c.__eval('Mesh.isLight()')) lightSeen = true;
+    }
+    check(maxH <= (mode.name === 'entity' ? 380 : 110), tag + '大量同時発動でメッシュ上限超過: ' + maxH);
+    if (mode.name === 'entity') {
+      check(W.maxEnts <= 400 + 20, tag + '大量同時発動で実エンティティ400超過: ' + W.maxEnts);
+      check(lightSeen, tag + '大量同時発動で軽量化モードに入らない(最大' + maxH + ')');
+    }
+    check(c.__eval('Mesh.thinCore') === 0, tag + '間引きでコア演出(prio2)を消した');
+    c.__eval('Eng.purge("p1");');
+    c.__tick(320);
+    check(c.__eval('Mesh.h.length') === 0 && c.__eval('Anim.list.length') === 0, tag + '大量発動後にメッシュ/アニメが残る ' + c.__eval('Mesh.report()'));
+    if (mode.name === 'entity') check(W.meshCreated === W.meshDeleted, tag + '大量発動後の deleteEntity 漏れ: 生成' + W.meshCreated + ' 削除' + W.meshDeleted);
+    else check(Object.keys(c.__eval('Mesh.cells')).length === 0 && c.__eval('Mesh.cellN') === 0, tag + 'ブロック代替のセルが残る');
+    c.__eval('Mobs.list.forEach(function(m){m.hp=m.max;});');
+    c.__tick(140);
+
     /* --- 7. Bキー(ショップ)メニュー --- */
     var sh = W.shop.p1 || {};
     ['Stats/stat_hp', 'Stats/stat_atk', 'Stats/stat_spd', 'Stats/stat_preset', 'Moves/slot_0', 'Moves/slot_4', 'Moves/slot_default', 'Type/type_sel', 'Info/info_status', 'Info/info_save',
@@ -459,7 +614,6 @@ function run(code) {
 
 
     /* --- 8. 新機能 --- */
-    function ev(expr) { return JSON.parse(c.__eval('JSON.stringify(' + expr + ')')); }
     c.__eval('Mobs.list.filter(function(m){return m.once;}).forEach(Mobs.drop);');
     c.onPlayerChat('p1', '!lobby', 'g');
     c.__tick(10);
@@ -804,11 +958,11 @@ function run(code) {
     }
   });
 
-  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
+  var summary = '相性100通り一致 / 500技(各タイプ20/20/10・ランク内訳・指定名) / 全500技の発動(entity全数/block抜き取り) / 演出(12モチーフ・3段階フェーズ・補間アニメ・ヒット手応え・大量発動の上限/コア保護) / ガチャ3種 / 技Lv / 保存 / ランクマッチ・大乱闘・コロシアム(ウェーブ/ボス/退出)・コードブロック会場検知 / UI / メッシュ上限・TTL・hideDist / 耐障害3種';
   return { ok: failures.length === 0, failures: failures, notes: notes, summary: summary };
 }
 
-module.exports = { run: run };
+module.exports = { run: run, makeWorld: makeWorld, load: load };
 
 if (require.main === module) {
   var fs = require('fs'), path = require('path');

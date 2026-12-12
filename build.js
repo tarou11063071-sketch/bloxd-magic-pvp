@@ -18,7 +18,7 @@ var OUT = path.join(ROOT, 'dist_world_code.js');
 
 /* 結合順（依存順）。ここに無い src/*.js があればエラーにする */
 var FILES = [
-  '01_config.js', '02_types.js', '03_mesh_mgr.js', '04_move_engine.js',
+  '01_config.js', '02_types.js', '03_mesh_mgr.js', '04_move_engine.js', '04b_vfx.js',
   '05_moves_init.js',
   'moves/01_normal.js', 'moves/02_fire.js', 'moves/03_water.js', 'moves/04_grass.js', 'moves/05_electric.js',
   'moves/06_ice.js', 'moves/07_rock.js', 'moves/08_steel.js', 'moves/09_dark.js', 'moves/10_ghost.js',

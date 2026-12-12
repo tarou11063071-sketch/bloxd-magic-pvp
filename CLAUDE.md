@@ -20,7 +20,8 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 | `src/01_config.js` | `CFG`(全定数) / `Dbg` / `U`,`V`(数学) / **`A`(Bloxd APIアダプタ)** |
 | `src/02_types.js` | 10タイプ・相性表・固有パッシブ・ランク・ステータス式(`Calc`)・`moveLine()` |
 | `src/03_mesh_mgr.js` | **`Mesh`(メッシュ一元管理)** と `Fx`(演出ヘルパー) |
-| `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/`Sched`/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
+| `src/04_move_engine.js` | `Status`/`Ent`/`Eng`/`Combat`/`Sched`/**`Anim`(毎tick補間アニメ)**/`Proj`/`Zone`/`Fam`/`Mobs` と 16種の挙動型 `Kinds.*`、`defineMove()` |
+| `src/04b_vfx.js` | **`Vfx`(演出ライブラリ)**: 12モチーフ×バリエーション、3段階フェーズ、ヒット手応え。`VFX_MOTIFS` / `VFX_BURST` |
 | `src/05_moves_init.js` | `M`=`defineMove` と `Moves.ids/ofType/initialOwned/defaultLoadout`(技データ本体は下) |
 | `src/moves/01_normal.js … 10_ghost.js` | **全500技**(タイプごと物理20・特殊20・魔法10)。ID は `nor_01…nor_50`(`nor/fir/wat/gra/ele/ice/roc/ste/dar/gho`、1-20物理・21-40特殊・41-50魔法) |
 | `src/06_progress.js` | `Eco`(コイン) / `Gacha`(3種) / `Lv`(技Lv1〜5) / `Rank`(木〜ムーンオーブ) / `Store`(永続保存) |
@@ -43,13 +44,25 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 
 Bloxd のメッシュは **物理なし400個 / 描画100個** が上限。`src/03_mesh_mgr.js` が全メッシュを管理する。
 
-- `Mesh.spawn({pos, block, size, ttl, prio, owner, follow})` 以外で演出エンティティを作らない。`Fx.*` も内部で `Mesh.spawn` を使う。
+- `Mesh.spawn({pos, block, size|scl, rot, e, d, layer, ttl, prio, owner, follow, moving})` 以外で演出エンティティを作らない。`Fx.*`/`Vfx.*` も内部で `Mesh.spawn` を使う(`Vfx.part` が唯一の入口)。
+- 変形は `Mesh.xform(h, pos, rot, scl)`(`Anim` が毎tick呼ぶ)。回転/拡縮APIは未確認なので `CFG.FX.ENT_ROT/ENT_SCALE` の候補が有れば使い、無ければ位置だけ動く。
+- **ブロック代替描画**では細長いパーツ(最大辺 ≥ `FX.SEG_MIN`)を長軸に沿って最大 `FX.SEG_MAX` セルで描き、差分だけ `setBlock` する。粒子数は `FX.BLOCK_QUALITY` 倍、アニメは `FX.BLOCK_ANIM_EVERY` tickおき。
 - **`hideDist: 40`**: プレイヤーから40ブロック以内にしか生成しない(+エンジンにも `hideDist` を渡す)。
 - **TTL**: 全メッシュに強制寿命。`CFG.MESH.MAX_TTL`(9s)を超える寿命は存在しない。
-- **300個超(`SOFT`)または近傍100個超で自動軽量化**: `prio:0`(装飾)を作らない / 寿命を半分に。
+- **300個超(`SOFT`)または近傍100個超で自動軽量化**: `prio:0`(装飾)を作らない / 寿命を半分に / 粒子数 `FX.LIGHT_QUALITY` 倍。さらに `Mesh.thin()` が既存の破片(prio0→prio1)を古い順に `THIN_TO` まで間引く。**コア(prio2)は絶対に間引かない**(寿命切れでのみ消える)。
 - **380個(`HARD`)で打ち止め**: 低優先度・古い順に強制削除してから生成。
 - **確実な `deleteEntity`**: `Mesh._kill` が必ず `A.remove()` を呼び、失敗したIDは再試行キューへ(最大5回)。`onClose`/`!clear` で `Mesh.clearAll()`。
-- `prio`: 0=装飾(軽量化時は作られない) / 1=通常 / 2=重要(弾・バリア・拘束の氷)。
+- `prio`: 0=装飾(軽量化時は作られない) / 1=通常 / 2=重要(弾・バリア・拘束の氷)。`Vfx` の層 `layer` は core→2 / shell→1 / debris→0。
+- 1tickに動かすパーツは `FX.XFORM_PER_TICK` が目安。超えたら prio<2 を交互に更新(位置は経過時間の閉形式なので遅れない)。
+
+## 演出エンジン（`Anim` + `Vfx`）
+
+- **全技は3段階**: ①予備動作 `Vfx.charge`(長さ `CFG.FX.PRECAST`: C 90ms〜S 200ms、**SSは1秒**で8方向から光が吸い込まれる+低音チャージSE。補助魔法はSS以外即時) → ②展開・飛翔(`Kinds` が `Vfx.strike/dash/leap/projNew/beam/breath/fallWarn/field/bind/summon/aura/shield/blink/ult` を呼ぶ) → ③命中・炸裂 `Vfx.impact`(閃光+衝撃波リング+炸裂パターン `bp` の破片+音+揺れ)。**判定は②の開始時**で、①の間に向きを変えれば照準も追従。①の後に不発(拘束された等)ならCTは返す。
+- `Anim.add(h, {dur, p0/p1 | vel+grav | orb | fn, ease, spin, r1, s1, kill, then})`: 経過時間から位置・回転・スケールを計算して毎tick `Mesh.xform`。`fn` は `{p, r}` を返してもよい。
+- 12モチーフ: `slash`(3枚重ねの剣閃) `rush`(2重オーラリング追従) `impact`(跳躍→8方向破片+2段衝撃波) `beam`(白コア+属性アウター+螺旋リング+球状爆発) `orb`(逆回転2重キューブ+2tickおきの残像) `multi`(発射口を上下左右にずらす連射) `fall`(赤い予告リング→上空から落下) `breath`(扇状シートがうねって前進) `field`(45度ずらした正方形2枚の魔法陣+光柱) `bind`(足元の陣→氷柱/ツタ/鎖がせり上がる) `summon`(大魔法陣→天への光柱→出現衝撃波) `ultimate`(SS一撃必殺4種の専用演出)。
+- タイプの質感は `TYPE_FX`(`02_types.js`): 芯色 `core`(emissiveColor) / 外殻色 `shell`(diffuseColor) / 差し色 `acc` / 粒子 `mote` / SEピッチ `pitch` / ブロック代替用の `cb/sb/db`。
+- ヒット手応え(`Vfx.onHit`/`Vfx.hitSnd`): ダメージ数値+「ばつぐん！/いまひとつ…」+「[タイプ一致]」、閃光+火花4〜6、低音+高音の2層SE、同じ相手への連続ヒットは高音のピッチが 1.0→1.15→1.3。
+- 効果音は確認済みの `hitHurt`/`rpgMetalClick` だけを使い、音色差はピッチと音量で付ける。カメラ揺れは `CFG.FX.SHAKE_API` の候補APIが有る環境だけ(無ければ何もしない)。
 - **入手できたAPIドキュメントに `createEntity` / `deleteEntity` は載っていない**。そのため現状は実質 **ブロック代替描画**（`api.setBlock`/`getBlock` は実在）で動く。`hideDist`・TTL・上限管理はブロック代替でも同じく効く。メッシュエンティティの作成APIが判明したら `A.createMesh` だけ差し替える。
 - エンティティAPIが使えない/不正な場合は自動で**ブロック代替描画**(演出を一時ブロックで表現し、TTLで Air に戻す)に切り替わる。
 - プレイヤー離脱時は `Eng.purge(id)` が `Mesh.clearOwner` / `Sched.clearOwner` 等を呼ぶ。
@@ -60,8 +73,11 @@ Bloxd のメッシュは **物理なし400個 / 描画100個** が上限。`src/
 
 ```js
 M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B', kind:'combo',
-    power:70, range:3.5, ct:8, hits:4, desc:'説明' });
+    power:70, range:3.5, ct:8, hits:4, animStyle: { m:'slash', v:'x', sp:1.2, n:4, bp:'x' }, desc:'説明' });
 ```
+
+- **`animStyle` は必須**(`Vfx.check` が検証)。`m`=モチーフ(`VFX_MOTIFS` のキー。kind ごとに使えるものが決まっている) `v`=バリエーション `sp`=回転速度倍率(0.3-3) `sc`=サイズ倍率(0.5-2.5) `n`=枚数/本数(1-12) `tn`=色味(0/1/2) `sh`=カメラ揺れ `bp`=炸裂パターン(`VFX_BURST`) `u`=SSだけ1。**同じタイプ内で animStyle が完全一致する技を作らない**(スモークテストが検出)。
+  - field の `heal`/`shield`/`aura` はそれぞれ `healZone`/`barrier`/`buff` 専用。
 
 - `cat`: `phys`(物理=攻撃) / `spec`(特殊=特攻) / `atkMagic`(攻撃魔法=魔法) / `support`(補助魔法=魔法)
 - `rank` と `ct`/`power` は範囲検証される(C 3-5s・B 6-10s・A 11-18s・S 20-30s・SS 35-50s)。外れると `Dbg.errors` に出てスモークテストが落ちる。
@@ -126,9 +142,10 @@ API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古�
 
 ## スモークテスト(`tools/smoke_test.js`)が見ているもの
 
-相性表100通りを仕様と突き合わせ / 50技の内訳(物理2・特殊1・攻撃魔法1・補助魔法1 ×10タイプ) / ランクCT範囲 /
+相性表100通りを仕様と突き合わせ / 500技の内訳(各タイプ 物理20・特殊20・魔法10、ランク内訳、指定名) / ランクCT範囲 /
+**演出**: 全500技の animStyle 整合・タイプ内の完全な使い回し無し・12モチーフ全使用・指定技(ひのこ/かえんほうしゃ/だいもんじ/ふんか/一撃必殺4種)の見た目 / SSは1秒チャージ中に判定が出ない / 弾が逆回転2重キューブで毎tick補間+残像 / 12モチーフ代表技のパーツ数・補間トラック数・①②③フェーズ / ヒット表示(数値・ばつぐん・タイプ一致)と2層SE・ピッチ1.0→1.15→1.3 / S・SS大量同時発動でも上限内・コアを間引かない・最後は全消滅 /
 全500技の実発動(block モードは抜き取り)(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
-ガチャ(3種のカテゴリ/ランク確率/10連保証/重複) / 技Lv(威力・CT・効果時間・費用) / 保存(再入室で復元・改ざんコード耐性・入室時の全アイテム削除) / ランクマッチ(マッチング・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルコイン) / CPU戦(報酬・CPU攻撃・後始末) / API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
+ガチャ(3種のカテゴリ/ランク確率/10連保証/重複) / 技Lv(威力・CT・効果時間・費用) / 保存(再入室で復元・改ざんコード耐性・入室時の全アイテム削除) / ランクマッチ(マッチング・カウントダウン・勝敗pt/coin・離脱) / 大乱闘(キルコイン) / コロシアム(ウェーブ・ボス・退出・会場自動検知) / API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。
 
 ## コロシアム(連戦＆ボス戦)
 

@@ -11,19 +11,24 @@
  *  - エンティティAPIが使えない/不正な場合は自動でブロック代替描画へ切替
  *
  *  prio: 0=装飾(軽量化時は作らない) 1=通常 2=重要(弾・陣・バリア)
+ *  layer: 'core'(芯・発光) / 'shell'(外殻) / 'debris'(破片・残像) … 04b_vfx.js の演出パーツの層。
+ *         SOFT 超過時は debris から間引き、core は絶対に消さない(寿命切れのみ)。
+ *  変形: pos / rot[rx,ry,rz] / scl[w,h,d]。Mesh.xform() で毎tick補間更新(Anim が呼ぶ)。
+ *        ブロック代替描画では細長いパーツ(scl の最大辺 >= FX.SEG_MIN)を長軸に沿って最大 FX.SEG_MAX セルで描く。
  * ===================================================================== */
 
 var Mesh = {
   mode: 'none',
   h: [],            // 生存ハンドル
   cells: {},        // ブロック代替時の占有セル "x,y,z" -> handle
+  cellN: 0,         // 使用中のセル数
   budget: 0,        // 今tickの装飾生成予算
   near: 0,          // プレイヤー近傍(hideDist内)にあるメッシュ数
   _nearTick: 0,
   entFail: 0,
   retry: [],        // deleteEntity に失敗したエンティティID(再試行キュー)
   _verified: false,
-  stat: { spawned: 0, removed: 0, evicted: 0, skipped: 0, entErr: 0, ttlKill: 0 }
+  stat: { spawned: 0, removed: 0, evicted: 0, skipped: 0, entErr: 0, ttlKill: 0, thinned: 0, peak: 0 }
 };
 
 Mesh.init = function () {
@@ -34,10 +39,12 @@ Mesh.init = function () {
 };
 
 Mesh.total = function () { return Mesh.h.length; };
+Mesh.cap = function () { return Mesh.mode === 'block' ? Math.min(CFG.MESH.BLOCK_MAX, CFG.MESH.HARD) : CFG.MESH.HARD; };
 
-/* 軽量化モードか */
+/* 軽量化モードか(300個超 / 近傍100個超 / ブロック代替で上限の75%超) */
 Mesh.isLight = function () {
-  return Mesh.h.length >= CFG.MESH.SOFT || Mesh.near >= CFG.MESH.MAX_RENDER;
+  return Mesh.h.length >= CFG.MESH.SOFT || Mesh.near >= CFG.MESH.MAX_RENDER ||
+    (Mesh.mode === 'block' && (Mesh.h.length >= CFG.MESH.BLOCK_MAX * 0.75 || Mesh.cellN >= CFG.FX.BLOCK_CELLS));
 };
 
 Mesh._key = function (c) { return c[0] + ',' + c[1] + ',' + c[2]; };
@@ -45,23 +52,57 @@ Mesh._key = function (c) { return c[0] + ',' + c[1] + ',' + c[2]; };
 /* エンジンのブロック衝突判定用: そのセルが演出ブロックか */
 Mesh.isFxCell = function (x, y, z) { return !!Mesh.cells[x + ',' + y + ',' + z]; };
 
-Mesh._placeBlock = function (h, pos) {
-  var c = V.floor(pos), k = Mesh._key(c);
-  if (Mesh.cells[k] && Mesh.cells[k] !== h) return false;
-  if (A.block(c[0], c[1], c[2]) !== 'Air') return false;
-  if (!A.setBlock(c[0], c[1], c[2], h.block)) return false;
-  Mesh.cells[k] = h;
-  h.cell = c;
-  return true;
+/* ブロック代替: このハンドルが占めるべきセル一覧 */
+Mesh._cellsFor = function (h) {
+  var p = h.pos, s = h.scl, F = CFG.FX, L = Math.max(s[0], s[1], s[2]);
+  if (L < F.SEG_MIN || Mesh.cellN >= F.BLOCK_CELLS) return [V.floor(p)];
+  var ax = s[0] === L ? [1, 0, 0] : (s[1] === L ? [0, 1, 0] : [0, 0, 1]);
+  var d = V.rot(ax, h.rot), k = Math.min(F.SEG_MAX, Math.ceil(L)), out = [], seen = {};
+  for (var i = 0; i < k; i++) {
+    var c = V.floor(V.add(p, V.mul(d, L * (i / (k - 1) - 0.5) * 0.9))), kk = Mesh._key(c);
+    if (!seen[kk]) { seen[kk] = 1; out.push(c); }
+  }
+  return out;
 };
 
-Mesh._clearBlock = function (h) {
-  if (!h.cell) return;
-  var k = Mesh._key(h.cell);
-  if (Mesh.cells[k] === h) {
-    delete Mesh.cells[k];
-    if (A.block(h.cell[0], h.cell[1], h.cell[2]) === h.block) A.setBlock(h.cell[0], h.cell[1], h.cell[2], 'Air');
+/* ブロック代替: 差分だけ setBlock する(動かないセルは触らない) */
+Mesh._raster = function (h) {
+  var want = Mesh._cellsFor(h), keep = {}, i, k, c;
+  for (i = 0; i < want.length; i++) keep[Mesh._key(want[i])] = want[i];
+  var mine = h.cells || [];
+  var next = [];
+  for (i = 0; i < mine.length; i++) {
+    k = Mesh._key(mine[i]);
+    if (keep[k]) { next.push(mine[i]); delete keep[k]; }
+    else Mesh._clearCell(h, mine[i]);
   }
+  for (k in keep) {
+    c = keep[k];
+    if (Mesh.cells[k] && Mesh.cells[k] !== h) continue;
+    if (A.block(c[0], c[1], c[2]) !== 'Air') continue;
+    if (!A.setBlock(c[0], c[1], c[2], h.block)) continue;
+    Mesh.cells[k] = h; Mesh.cellN++;
+    next.push(c);
+  }
+  h.cells = next;
+  h.cell = next.length ? next[0] : null;
+  return next.length > 0;
+};
+
+Mesh._clearCell = function (h, c) {
+  var k = Mesh._key(c);
+  if (Mesh.cells[k] !== h) return;
+  delete Mesh.cells[k]; Mesh.cellN--;
+  if (A.block(c[0], c[1], c[2]) === h.block) A.setBlock(c[0], c[1], c[2], 'Air');
+};
+
+/* 互換: 1点にブロックを置く */
+Mesh._placeBlock = function (h, pos) { h.pos = pos; return Mesh._raster(h); };
+
+Mesh._clearBlock = function (h) {
+  var cs = h.cells || [];
+  for (var i = 0; i < cs.length; i++) Mesh._clearCell(h, cs[i]);
+  h.cells = [];
   h.cell = null;
 };
 
@@ -107,8 +148,9 @@ Mesh._visible = function (pos) {
 };
 
 /*
- * spec: { pos:[x,y,z], block:'Ice', size:0.5, ttl:ms, prio:0|1|2,
- *         owner:id, follow:id, offset:[x,y,z] }
+ * spec: { pos:[x,y,z], block:'Ice', size:0.5 | scl:[w,h,d], rot:[rx,ry,rz], e:'#芯色', d:'#外殻色',
+ *         layer:'core'|'shell'|'debris', ttl:ms, prio:0|1|2, owner:id, follow:id, offset:[x,y,z],
+ *         moving:true(直後に Anim で動かす: ブロック代替で初期セルが塞がっていても生成する) }
  * 戻り値: ハンドル or null(生成しなかった)
  */
 Mesh.spawn = function (spec) {
@@ -121,47 +163,63 @@ Mesh.spawn = function (spec) {
   if (prio === 1 && Mesh.budget < -M.SPAWN_PER_TICK) { Mesh.stat.skipped++; return null; }
   Mesh.budget--;
 
-  var cap = (Mesh.mode === 'block') ? M.BLOCK_MAX : M.HARD;
-  if (cap > M.HARD) cap = M.HARD;
-  if (Mesh.h.length >= cap) {
+  if (Mesh.h.length >= Mesh.cap()) {
     if (!Mesh._evict(prio)) { Mesh.stat.skipped++; return null; }
   }
 
   var ttl = U.clamp(spec.ttl || M.DEFAULT_TTL, 80, M.MAX_TTL);
   if (Mesh.isLight() && prio < 2) ttl = Math.max(80, ttl * 0.5);
-  var t = U.now();
+  var t = U.now(), sz = spec.size || 0.5;
   var h = {
-    id: null, cell: null, pos: spec.pos.slice(), block: spec.block || 'Stone',
-    size: spec.size || 0.5, born: t, expire: t + ttl, prio: prio,
+    id: null, cell: null, cells: [], pos: spec.pos.slice(), block: spec.block || 'Stone',
+    size: sz, scl: spec.scl ? spec.scl.slice() : [sz, sz, sz], rot: spec.rot ? spec.rot.slice() : [0, 0, 0],
+    e: spec.e || null, d: spec.d || null, layer: spec.layer || null,
+    born: t, expire: t + ttl, prio: prio,
     owner: spec.owner || null, follow: spec.follow || null, offset: spec.offset || [0, 0, 0]
   };
 
   if (Mesh.mode === 'entity') {
-    h.id = Mesh._entSpawn({ pos: h.pos, block: h.block, size: h.size, ttl: ttl });
+    h.id = Mesh._entSpawn({ pos: h.pos, block: h.block, size: sz, scl: h.scl, rot: h.rot, e: h.e, d: h.d, ttl: ttl });
     if (h.id === null) {
       if (Mesh.mode !== 'block') return null;     // まだ entity モード: この1個は諦める
     }
   }
   if (Mesh.mode === 'block' && h.id === null) {
-    if (!Mesh._placeBlock(h, h.pos) && !h.follow && prio < 2) { Mesh.stat.skipped++; return null; }
+    /* 置けなかった(他の演出と同じセル等): 動く予定のパーツ(moving)は生かしておき、動いた先で描く */
+    if (!Mesh._raster(h) && !h.follow && !spec.moving && prio < 2) { Mesh.stat.skipped++; return null; }
   }
   Mesh.h.push(h);
   Mesh.stat.spawned++;
+  if (Mesh.h.length > Mesh.stat.peak) Mesh.stat.peak = Mesh.h.length;
   return h;
 };
 
-Mesh.move = function (h, pos) {
+/* 位置・回転・拡縮をまとめて更新(null の項目は据え置き) */
+Mesh.xform = function (h, pos, rot, scl) {
   if (!h || h.dead) return;
-  h.pos = pos;
+  var moved = false, turned = false;
+  if (pos) {
+    var dp = Math.abs(pos[0] - h.pos[0]) + Math.abs(pos[1] - h.pos[1]) + Math.abs(pos[2] - h.pos[2]);
+    if (dp > 0.004) { h.pos = pos; moved = true; }
+  }
+  if (rot) {
+    var dr = Math.abs(rot[0] - h.rot[0]) + Math.abs(rot[1] - h.rot[1]) + Math.abs(rot[2] - h.rot[2]);
+    if (dr > 0.01) { h.rot = rot; turned = true; }
+  }
+  if (scl) {
+    var ds = Math.abs(scl[0] - h.scl[0]) + Math.abs(scl[1] - h.scl[1]) + Math.abs(scl[2] - h.scl[2]);
+    if (ds > 0.01) { h.scl = scl; turned = true; }
+  }
+  if (!moved && !turned) return;
   if (h.id !== null) {
-    A.call('setPosition', null, function () { api.setPosition(h.id, pos[0], pos[1], pos[2]); });
+    if (moved) { var P = h.pos, id = h.id; A.call('setPosition', null, function () { api.setPosition(id, P[0], P[1], P[2]); }); }
+    if (turned) A.meshXform(h.id, h.rot, h.scl);
   } else if (Mesh.mode === 'block') {
-    var c = V.floor(pos);
-    if (h.cell && h.cell[0] === c[0] && h.cell[1] === c[1] && h.cell[2] === c[2]) return;
-    Mesh._clearBlock(h);
-    Mesh._placeBlock(h, pos);
+    Mesh._raster(h);
   }
 };
+
+Mesh.move = function (h, pos) { Mesh.xform(h, pos, null, null); };
 
 /* index i のハンドルを確実に削除 */
 Mesh._kill = function (i) {
@@ -191,6 +249,7 @@ Mesh.clearOwner = function (owner) {
 Mesh.clearAll = function () {
   for (var i = Mesh.h.length - 1; i >= 0; i--) Mesh._kill(i);
   Mesh.cells = {};
+  Mesh.cellN = 0;
   Mesh._flushRetry(100);
 };
 
@@ -203,7 +262,19 @@ Mesh._flushRetry = function (max) {
   }
 };
 
-/* 毎tick: 予算リセット / follow 追従 / TTL 切れ削除 / 描画圧の計測 */
+/* SOFT 超過時: 破片(prio0)を古い順に THIN_TO まで間引く。足りなければ外殻(prio1)。コア(prio2)は触らない */
+Mesh.thin = function () {
+  var M = CFG.MESH, lim = Mesh.mode === 'block' ? Math.floor(M.BLOCK_MAX * 0.7) : M.THIN_TO;
+  if (Mesh.h.length <= (Mesh.mode === 'block' ? Math.floor(M.BLOCK_MAX * 0.85) : M.SOFT)) return;
+  for (var pr = 0; pr <= 1 && Mesh.h.length > lim; pr++) {
+    var list = [];
+    for (var i = 0; i < Mesh.h.length; i++) if (Mesh.h[i].prio === pr) list.push(Mesh.h[i]);
+    list.sort(function (a, b) { return a.born - b.born; });
+    for (var k = 0; k < list.length && Mesh.h.length > lim; k++) { Mesh.remove(list[k]); Mesh.stat.thinned++; }
+  }
+};
+
+/* 毎tick: 予算リセット / follow 追従 / TTL 切れ削除 / 間引き / 描画圧の計測 */
 Mesh.update = function () {
   var t = U.now();
   Mesh.budget = CFG.MESH.SPAWN_PER_TICK;
@@ -212,12 +283,13 @@ Mesh.update = function () {
   for (i = Mesh.h.length - 1; i >= 0; i--) {
     h = Mesh.h[i];
     if (t >= h.expire) { Mesh.stat.ttlKill++; Mesh._kill(i); continue; }
-    if (h.follow) {
+    if (h.follow && !h.anim) {
       var p = A.pos(h.follow);
       if (!p) { Mesh._kill(i); continue; }
       Mesh.move(h, [p[0] + h.offset[0], p[1] + h.offset[1], p[2] + h.offset[2]]);
     }
   }
+  Mesh.thin();
   /* 描画圧(近傍数)は10tickに1回だけ計測 */
   Mesh._nearTick++;
   if (Mesh._nearTick >= 10) {
@@ -230,14 +302,16 @@ Mesh.update = function () {
 
 Mesh.report = function () {
   var s = Mesh.stat;
-  return 'mesh mode=' + Mesh.mode + ' alive=' + Mesh.h.length + ' near=' + Mesh.near +
-    ' light=' + (Mesh.isLight() ? 'ON' : 'off') +
+  return 'mesh mode=' + Mesh.mode + ' alive=' + Mesh.h.length + ' cells=' + Mesh.cellN + ' near=' + Mesh.near +
+    ' light=' + (Mesh.isLight() ? 'ON' : 'off') + ' peak=' + s.peak +
     ' spawned=' + s.spawned + ' removed=' + s.removed + ' ttl=' + s.ttlKill +
-    ' evicted=' + s.evicted + ' skipped=' + s.skipped + ' entErr=' + s.entErr;
+    ' evicted=' + s.evicted + ' thinned=' + s.thinned + ' skipped=' + s.skipped + ' entErr=' + s.entErr +
+    ' tracks=' + (typeof Anim !== 'undefined' ? Anim.list.length : 0);
 };
 
 /* ---------------------------------------------------------------------
- * Fx: 演出ヘルパー（すべて Mesh.spawn 経由 = 上限管理の対象）
+ * Fx: 汎用の簡易演出(すべて Mesh.spawn 経由 = 上限管理の対象)。
+ *   技ごとの本格演出は 04b_vfx.js の Vfx(12モチーフ) が担当。ここは CPU攻撃・やけど等の共通部品。
  * ------------------------------------------------------------------- */
 var Fx = { _blk: {} };
 
@@ -252,57 +326,24 @@ Fx.blk = function (type) {
   return name;
 };
 
-Fx.sound = function (kind, pos) { A.sound(kind, pos); };
+Fx.sound = function (kind, pos, vol, rate) { A.sound(kind, pos, vol, rate); };
 
-/* 火花（ヒットスパーク） */
-Fx.spark = function (pos, type, n) {
-  n = n || 3;
-  for (var i = 0; i < n; i++) {
-    Mesh.spawn({
-      pos: [pos[0] + U.rand(-0.6, 0.6), pos[1] + U.rand(-0.3, 0.7), pos[2] + U.rand(-0.6, 0.6)],
-      block: Fx.blk(type), size: 0.3, ttl: U.rand(180, 360), prio: 0
-    });
-  }
-};
+/* 火花(ヒットスパーク): タイプの質感の粒が飛び散る */
+Fx.spark = function (pos, type, n) { Vfx.motes(Vfx.style0(type), pos, n || 3, 3.5); };
 
-/* 剣閃: 前方に弧を描く */
+/* 剣閃 */
 Fx.slash = function (pos, dir, type, reach, big) {
-  var hd = V.hdir(dir), n = big ? 7 : 5, base = [pos[0], pos[1] + 1.1, pos[2]];
-  for (var i = 0; i < n; i++) {
-    var a = (i / (n - 1) - 0.5) * 2.0;                 // -1.0 .. 1.0 rad
-    var d = V.rotY(hd, a);
-    Mesh.spawn({
-      pos: V.add(base, V.mul(d, reach || 2.2)),
-      block: Fx.blk(type), size: big ? 0.55 : 0.4, ttl: big ? 320 : 240, prio: 0
-    });
-  }
+  var S = Vfx.style0(type, big ? 1.2 : 0.9);
+  Vfx.blade(S, [pos[0], pos[1] + 1.1, pos[2]], dir, (reach || 2.2) * 0.9, -1.0, 1.0, big ? 160 : 130, 0.5, 0);
 };
 
-/* 地面の輪（衝撃波・陣の縁） */
+/* 地面の衝撃波リング */
 Fx.ring = function (pos, r, type, ttl, n, prio) {
-  n = n || 10;
-  for (var i = 0; i < n; i++) {
-    var a = (i / n) * Math.PI * 2;
-    Mesh.spawn({
-      pos: [pos[0] + Math.cos(a) * r, pos[1] + 0.2, pos[2] + Math.sin(a) * r],
-      block: Fx.blk(type), size: 0.35, ttl: ttl || 400, prio: prio === undefined ? 0 : prio
-    });
-  }
+  Vfx.ring(Vfx.style0(type), pos, r * 0.3, r, Math.min(ttl || 400, 900), n || 10, 0.15, prio === undefined ? 'debris' : (prio >= 1 ? 'shell' : 'debris'));
 };
 
-/* 直線（ビーム） */
-Fx.line = function (a, b, type, step, ttl) {
-  var d = V.sub(b, a), l = V.len(d);
-  if (l < 0.5) return;
-  var u = V.mul(d, 1 / l), s = step || 1.6;
-  for (var t = 0; t <= l; t += s) {
-    Mesh.spawn({ pos: V.add(a, V.mul(u, t)), block: Fx.blk(type), size: 0.4, ttl: ttl || 260, prio: 0 });
-  }
-};
+/* 直線(簡易ビーム) */
+Fx.line = function (a, b, type, step, ttl) { Vfx.bar(Vfx.style0(type), a, b, 0.22, 'core', ttl || 260, 4); };
 
 /* 着弾 */
-Fx.impact = function (pos, r, type) {
-  Fx.ring(pos, Math.min(r, 6), type, 420, Math.max(6, Math.min(14, Math.round(r * 3))), 0);
-  Fx.spark(pos, type, 4);
-  Fx.sound('heavy', pos);
-};
+Fx.impact = function (pos, r, type) { Vfx.impact(Vfx.style0(type), pos, r, {}); };

@@ -35,10 +35,39 @@ var TYPES = [
     passive: { name: '幽玄の魔力',     desc: 'ジャンプ力UP＆魔法性能+10%',          jumpLv: 1, magicMult: 1.10 } }
 ];
 
+/* ---- タイプ別の演出設計(04b_vfx.js が使う) ----
+ *  core  = 芯カラー(emissiveColor: 発光)   shell = 外殻カラー(diffuseColor)   acc = 差し色
+ *  cb/sb/db = ブロック代替描画時の 芯/外殻/破片 ブロック候補(先頭から実在するものを使う)
+ *  mote  = 漂う粒子の質感(ember 火の粉が上昇 / drop 水滴が跳ねて波紋 / leaf 葉が舞う / bolt 折れ線の稲妻 /
+ *          crystal 菱形の結晶と雪片 / rock 重い岩塊 / glint 鋭い金属片 / void 吸い込まれる闇 / wisp 揺れる霊火 / prism 虹のプリズム)
+ *  pitch = 専用SEの基準ピッチ   snd = 命中時の高音レイヤーに使う音   heavy = 地響き(低音を強く) */
+var TYPE_FX = {
+  normal:   { core: '#ffffff', shell: '#d8d8c8', acc: '#ffd6ff', mote: 'prism',   pitch: 1.05, snd: 'hit',   heavy: 0,
+              cb: ['White Wool', 'Marble', 'Stone'], sb: ['Marble', 'Stone'], db: ['Glass', 'Marble', 'Stone'] },
+  fire:     { core: '#fff3b0', shell: '#ff4a12', acc: '#ff9a1a', mote: 'ember',   pitch: 0.95, snd: 'hit',   heavy: 0,
+              cb: ['Yellow Wool', 'Gold Block', 'Sand'], sb: ['Red Wool', 'Orange Wool', 'Gold Block'], db: ['Orange Wool', 'Gold Block', 'Sand'] },
+  water:    { core: '#bff4ff', shell: '#1250c8', acc: '#4ad0ff', mote: 'drop',    pitch: 1.1,  snd: 'hit',   heavy: 0,
+              cb: ['Light Blue Wool', 'Diamond Block', 'Glass'], sb: ['Blue Wool', 'Diamond Block', 'Glass'], db: ['Glass', 'Diamond Block'] },
+  grass:    { core: '#b6ff4a', shell: '#1d6b1d', acc: '#7aff9a', mote: 'leaf',    pitch: 1.15, snd: 'hit',   heavy: 0,
+              cb: ['Lime Wool', 'Oak Leaves', 'Grass Block'], sb: ['Green Wool', 'Oak Leaves', 'Grass Block'], db: ['Oak Leaves', 'Grass Block'] },
+  electric: { core: '#ffffff', shell: '#ffe000', acc: '#fff7a0', mote: 'bolt',    pitch: 1.4,  snd: 'hit',   heavy: 0,
+              cb: ['White Wool', 'Gold Block', 'Sand'], sb: ['Yellow Wool', 'Gold Block', 'Sand'], db: ['Gold Block', 'Sand'] },
+  ice:      { core: '#ffffff', shell: '#8fe8ff', acc: '#d8f8ff', mote: 'crystal', pitch: 1.3,  snd: 'ice',   heavy: 0,
+              cb: ['White Wool', 'Glass', 'Ice'], sb: ['Ice', 'Glass'], db: ['Ice', 'Glass'] },
+  rock:     { core: '#ffa040', shell: '#6e6458', acc: '#a89880', mote: 'rock',    pitch: 0.7,  snd: 'heavy', heavy: 1,
+              cb: ['Orange Wool', 'Gold Block', 'Sand'], sb: ['Cobblestone', 'Stone'], db: ['Stone', 'Cobblestone', 'Dirt'] },
+  steel:    { core: '#ffffff', shell: '#8a8f99', acc: '#e0c060', mote: 'glint',   pitch: 1.2,  snd: 'metal', heavy: 0,
+              cb: ['White Wool', 'Iron Block', 'Marble'], sb: ['Iron Block', 'Stone'], db: ['Iron Block', 'Gold Block', 'Stone'] },
+  dark:     { core: '#ff2a8a', shell: '#120814', acc: '#7a1aa0', mote: 'void',    pitch: 0.8,  snd: 'hit',   heavy: 0,
+              cb: ['Magenta Wool', 'Pink Wool', 'Obsidian'], sb: ['Black Wool', 'Obsidian', 'Bedrock'], db: ['Obsidian', 'Bedrock'] },
+  ghost:    { core: '#8a7aff', shell: '#3a1a5a', acc: '#c0a0ff', mote: 'wisp',    pitch: 0.9,  snd: 'hit',   heavy: 0,
+              cb: ['Purple Wool', 'Glass', 'Marble'], sb: ['Black Wool', 'Obsidian', 'Glass'], db: ['Glass', 'Marble'] }
+};
+
 var TYPE_BY_ID = {};
 var TYPE_IDS = [];
 (function () {
-  for (var i = 0; i < TYPES.length; i++) { TYPE_BY_ID[TYPES[i].id] = TYPES[i]; TYPE_IDS.push(TYPES[i].id); }
+  for (var i = 0; i < TYPES.length; i++) { TYPE_BY_ID[TYPES[i].id] = TYPES[i]; TYPES[i].fx = TYPE_FX[TYPES[i].id]; TYPE_IDS.push(TYPES[i].id); }
 })();
 
 /* ---- 相性表（攻撃側 → 防御側）。無効(0倍)は存在しない ---- */
@@ -76,7 +105,7 @@ var Chart = {
     return Chart.EQ;
   },
   label: function (m) {
-    if (m > 1.5) return '抜群!';
+    if (m > 1.5) return 'ばつぐん！';
     if (m < 0.8) return 'いまひとつ…';
     return '';
   }
