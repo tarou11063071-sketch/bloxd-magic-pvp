@@ -16,6 +16,7 @@ Game.ensureInit = function () {
   if (Game.inited) return;
   Game.inited = true;
   Mesh.init();
+  UI.shopInit();
   Game.names.lobby = A.blockOk('Marble') ? 'Marble' : 'Stone';
   Game.names.rim = A.blockOk('Glass') ? 'Glass' : 'Stone';
   Game.names.inner = A.blockOk('Cobblestone') ? 'Cobblestone' : 'Stone';
@@ -213,29 +214,31 @@ Game.watch = function () {
 
 /* ---------------------------------------------------------------------
  * Bloxd コールバック
+ *   World Code のコールバックは「代入」で定義する(tick = (ms) => {} の形式)。tick は 1秒20回。
  * ------------------------------------------------------------------- */
-function onPlayerJoin(playerId, fromGameReset) {
+onPlayerJoin = function (playerId, fromGameReset) {
   safe(function () {
     Game.ensureInit();
     var P = Game.newPlayer(playerId);
     Game.toLobby(playerId);
     if (!Game.built && !Game.building && Game.tries === 0) Game.queueBuild();
     UI.render(P);
+    UI.shopBuild(P);
     Eng.applyEffects(playerId);
-    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まずタイプを選んでください（ホットバーの1〜5番を右クリック）', '#ffe070');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / メニュー=9番 or チャット !menu / ヘルプ=!help', '#cfe8ff');
-    A.msg(playerId, 'ロビーは安全地帯。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
+    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まず B キーでメニューを開き、タイプを選んでください', '#ffe070');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / Bキー(or 9番 or !menu)=ステータス配分・技の編成・タイプ変更 / !help', '#cfe8ff');
+    A.msg(playerId, 'ロビーは安全地帯(ここで配分・編成を変更)。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
   }, null, 'onPlayerJoin');
-}
+};
 
-function onPlayerLeave(playerId) {
+onPlayerLeave = function (playerId, serverIsShuttingDown) {
   safe(function () {
     Eng.purge(playerId);
     delete Players[playerId];
   }, null, 'onPlayerLeave');
-}
+};
 
-function onPlayerClick(playerId, wasAltClick) {
+onPlayerClick = function (playerId, wasAltClick) {
   safe(function () {
     if (!wasAltClick) return;
     var P = Players[playerId];
@@ -245,41 +248,59 @@ function onPlayerClick(playerId, wasAltClick) {
     P.lastClick = t;
     UI.click(playerId, A.selSlot(playerId));
   }, null, 'onPlayerClick');
-}
+};
 
-function onRespawnPlayer(playerId) {
-  safe(function () { Game.afterRespawn(playerId); }, null, 'onRespawnPlayer');
-}
+/* Bキーのショップ画面で「決定」が押された */
+onPlayerBoughtShopItem = function (playerId, categoryKey, itemKey, item, userInput) {
+  safe(function () { UI.shopBought(playerId, categoryKey, itemKey, item, userInput); }, null, 'onPlayerBoughtShopItem');
+};
+
+/* 死亡後の復活地点はロビー(座標配列を返す) */
+onRespawnRequest = function (playerId) {
+  var L = CFG.LOBBY;
+  safe(function () { if (Players[playerId]) { Eng.purge(playerId); Game.resetStatus(playerId); } }, null, 'onRespawnRequest');
+  return [L.x + 0.5, L.y + 1, L.z + 0.5];
+};
 
 /* 素手/アイテム攻撃のダメージは無効化（ダメージは全て技エンジン経由） */
-function onPlayerDamagingOtherPlayer(attackingPlayer, damagedPlayer, damageDealt, withItem) {
+onPlayerDamagingOtherPlayer = function (attackingPlayer, damagedPlayer, damageDealt, withItem, bodyPartHit, damagerDbId) {
   return 'preventDamage';
-}
+};
+onPlayerDamagingMob = function (playerId, mobId, damageDealt, withItem) {
+  return 'preventDamage';
+};
 
-function onPlayerChat(playerId, chatMessage, channelName) {
+onPlayerChat = function (playerId, chatMessage, channelName) {
   var handled = safe(function () { return UI.chat(playerId, chatMessage); }, false, 'onPlayerChat');
-  if (handled) return false;
-}
+  if (handled) return false;            // コマンドはチャットに流さない
+};
 
-/* ワールド保護: ブロック破壊/設置/アイテムドロップを禁止 */
-function onPlayerChangeBlock(playerId, x, y, z, fromBlock, toBlock) { return 'preventChange'; }
-function onPlayerDropItem(playerId, itemName) { return 'preventDrop'; }
+/* ワールド保護: ブロック破壊/設置/ドロップを禁止 */
+onPlayerChangeBlock = function (playerId, x, y, z, fromBlock, toBlock) { return 'preventChange'; };
+onPlayerDropItem = function (playerId, x, y, z, itemName, itemAmount, fromIdx) { return 'preventDrop'; };
 
-function onClose() {
+/* ホットバーの技アイテムを動かせないようにする */
+onPlayerMoveItemOutOfInventory = function () { return 'preventChange'; };
+onPlayerMoveInvenItem = function () { return 'preventChange'; };
+onPlayerMoveItemIntoIdxs = function () { return 'preventChange'; };
+onPlayerSwapInvenSlots = function () { return 'preventChange'; };
+onPlayerMoveInvenItemWithAmt = function () { return 'preventChange'; };
+
+onClose = function (serverIsShuttingDown) {
   safe(Mesh.clearAll, null, 'onClose');
-}
+};
 
-function tick() {
+tick = function (ms) {
   Game.ensureInit();
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
   Game.watchN++;
-  if (Game.watchN % 10 === 0) safe(Game.watch, null, 'watch');
+  if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');
   if (t - Game.lastCdSync >= 500) { Game.lastCdSync = t; safe(UI.syncCooldowns, null, 'syncCd'); }
-  /* アイテム移動などでホットバーが崩れても5秒ごとに復元 */
+  /* ホットバーが崩れても5秒ごとに復元 */
   if (t - Game.lastHotbar >= 5000) {
     Game.lastHotbar = t;
     for (var id in Players) if (Players[id].ui.mode === 'battle') safe(function () { UI.renderBattle(Players[id]); }, null, 'hotbar');
   }
-}
+};

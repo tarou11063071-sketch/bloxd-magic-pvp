@@ -72,7 +72,7 @@ banned.forEach(function (b) { if (b[0].test(stripped)) fail('World Codeで使え
 var seen = {};
 stripped.split('\n').forEach(function (line, i) {
   var m = /^(?:var|function)\s+([A-Za-z_$][\w$]*)/.exec(line);
-  if (!m) return;
+  if (!m) { m = /^(tick|on[A-Z]\w*)\s*=\s*function/.exec(line); if (m) { if (seen[m[1]] !== undefined) fail('コールバック ' + m[1] + ' が重複定義されています'); seen[m[1]] = i; } return; }
   if (seen[m[1]] !== undefined && m[1] !== 'M') fail('トップレベル名 "' + m[1] + '" が重複しています (行 ' + (seen[m[1]] + 1) + ' と ' + (i + 1) + ')');
   seen[m[1]] = i;
 });

@@ -7,6 +7,7 @@
  *  4. メッシュ     大量生成しても400/380を超えない・TTLで全消滅・deleteEntityの漏れ無し
  *  5. 耐障害       api が全部例外を投げても/存在しなくても落ちない
  *  6. 2モード      メッシュ: entity(createEntity有り) と block(無し) の両方
+ *  7. ショップ(B)  Shop API 経由の配分・編成・タイプ変更・ロビー限定ゲート
  * ===================================================================== */
 'use strict';
 var vm = require('vm');
@@ -33,7 +34,7 @@ var SPEC_CHART = {
 function makeWorld(opts) {
   var W = {
     T: 1000000, players: {}, ents: {}, nextEnt: 1, blocks: {}, calls: {}, msgs: [],
-    items: {}, meshCreated: 0, meshDeleted: 0, maxEnts: 0, setBlockCalls: 0,
+    items: {}, shop: {}, meshCreated: 0, meshDeleted: 0, maxEnts: 0, setBlockCalls: 0,
     badItems: opts.badItems || {}
   };
   function key(x, y, z) { return Math.floor(x) + ',' + Math.floor(y) + ',' + Math.floor(z); }
@@ -46,14 +47,25 @@ function makeWorld(opts) {
     getHealth: function (id) { var e = ent(id); return e ? e.hp : null; },
     getMaxHealth: function (id) { return 100; },
     setHealth: function (id, v) { var e = ent(id); if (e) e.hp = v; },
-    applyHealthChange: function (id, d) { var e = W.players[id]; if (e) e.hp = Math.max(0, Math.min(100, e.hp + d)); },
+    applyHealthChange: function (id, d) {
+      if (d !== Math.round(d)) throw new Error('applyHealthChange は整数のみ: ' + d);
+      var e = W.players[id]; if (e) e.hp = Math.max(0, Math.min(100, e.hp + d)); return !!(e && e.hp <= 0);
+    },
+    getBlockSolidity: function (x, y, z) { return (W.blocks[key(x, y, z)] || 'Air') !== 'Air'; },
+    configureShopCategory: function (c, cfg) { W.shopCats = W.shopCats || {}; W.shopCats[c] = cfg; },
+    createShopItemForPlayer: function (id, cat, k, item) {
+      if (!item || !item.image) throw new Error('shop item needs image');
+      (W.shop[id] = W.shop[id] || {})[cat + '/' + k] = item;
+    },
+    openShop: function (id, toggle) { W.shopOpened = (W.shopOpened || 0) + 1; },
+    sendOverShopInfo: function (id, t) { W.shopInfo = t; W.msgs.push(t); },
     applyImpulse: function (id, x, y, z) { var e = ent(id); if (e) e.pos = [e.pos[0] + x * 0.05, e.pos[1], e.pos[2] + z * 0.05]; },
     setVelocity: function () {},
     applyEffect: function () {},
     sendMessage: function (id, t) { W.msgs.push(t); },
     broadcastMessage: function (t) { W.msgs.push(t); },
-    sendFlyingMiddleMessage: function (id, arr) { W.msgs.push(arr[0].str); },
-    broadcastSound: function () {},
+    sendFlyingMiddleMessage: function (id, arr, dist) { if (!Array.isArray(arr) || typeof dist !== 'number') throw new Error('flying msg 形式'); W.msgs.push(arr[0].str); },
+    broadcastSound: function (n, v, r, pos) { if (pos !== undefined && !(pos && pos.playerIdOrPos)) throw new Error('posSettings は {playerIdOrPos} 形式'); },
     getEntityName: function (id) { return 'P' + id; },
     getBlock: function (x, y, z) { return W.blocks[key(x, y, z)] || 'Air'; },
     setBlock: function (x, y, z, n) { W.setBlockCalls++; if (n === 'Air') delete W.blocks[key(x, y, z)]; else W.blocks[key(x, y, z)] = n; },
@@ -73,7 +85,7 @@ function makeWorld(opts) {
       W.ents[id] = { pos: [x, y, z], hp: 20, mob: true };
       return id;
     },
-    deleteEntity: function (id) {
+    despawnMob: function (id) {
       if (W.ents[id]) { if (W.ents[id].mesh) W.meshDeleted++; delete W.ents[id]; }
     }
   };
@@ -134,7 +146,7 @@ function run(code) {
     var tag = '[' + mode.name + '] ';
 
     /* --- コールバックの存在 --- */
-    ['tick', 'onPlayerJoin', 'onPlayerLeave', 'onPlayerClick', 'onRespawnPlayer', 'onPlayerChat', 'onPlayerDamagingOtherPlayer'].forEach(function (f) {
+    ['tick', 'onPlayerJoin', 'onPlayerLeave', 'onPlayerClick', 'onRespawnRequest', 'onPlayerChat', 'onPlayerDamagingOtherPlayer', 'onPlayerBoughtShopItem', 'onPlayerMoveInvenItem'].forEach(function (f) {
       check(c.__eval('typeof ' + f) === 'function', tag + f + ' が未定義');
     });
 
@@ -243,8 +255,10 @@ function run(code) {
 
     /* --- 3. UI --- */
     c.__eval('Players.p1.ui.mode="battle"; UI.render(Players.p1);');
-    var clickSeq = [[8], [0], [0], [5], [6], [7], [8], [8], [1], [0], [1], [5], [6], [7], [8], [8], [2], [0], [5], [8], [3], [4], [5], [6], [8]];
+    var clickSeq = [[0], [0], [5], [6], [7], [8], [8], [1], [0], [1], [5], [6], [7], [8], [8], [2], [0], [5], [8], [3], [4], [5], [6], [8]];
     W.players.p1.pos = [0.5, 151, 0.5];
+    c.onPlayerChat('p1', '!hotbar', 'g');
+    check(c.__eval('Players.p1.ui.mode') === 'main', tag + '!hotbar でホットバーメニューに入れない');
     clickSeq.forEach(function (s) { W.players.p1.sel = s[0]; c.onPlayerClick('p1', true); W.T += 200; });
     check(c.__eval('Players.p1.ui.mode') === 'battle', tag + 'UI遷移の後に戦闘画面に戻っていない (' + c.__eval('Players.p1.ui.mode') + ')');
     /* ステータス振り: 合計500固定 */
@@ -313,6 +327,65 @@ function run(code) {
     c.__tick(200);
     check(c.__eval('Status.isBound("' + m0 + '")') === false, tag + '拘束が解除されない');
 
+    /* --- 7. Bキー(ショップ)メニュー --- */
+    var sh = W.shop.p1 || {};
+    ['Stats/stat_hp', 'Stats/stat_atk', 'Stats/stat_spd', 'Stats/stat_preset', 'Moves/slot_0', 'Moves/slot_4', 'Moves/slot_default', 'Type/type_sel', 'Info/info_status', 'Info/info_warp']
+      .forEach(function (k) { check(!!sh[k], tag + 'ショップ項目が無い: ' + k); });
+    check(W.shopCats && W.shopCats.Stats && W.shopCats.Moves && W.shopCats.Type, tag + 'ショップカテゴリ未設定');
+    check(sh['Moves/slot_0'] && sh['Moves/slot_0'].userInput.type === 'dropdown' && sh['Moves/slot_0'].userInput.dropdownOptions.length === 52, tag + '編成ドロップダウンが全52技でない');
+    check(sh['Stats/stat_hp'].userInput.type === 'text' && sh['Stats/stat_hp'].canBuy === true, tag + 'ステータス入力欄の定義');
+    var opened0 = W.shopOpened || 0;
+    c.onPlayerChat('p1', '!menu', 'g');
+    check((W.shopOpened || 0) > opened0, tag + '!menu でショップ(Bキー画面)が開かない');
+    c.__eval('Players.p1.ui.mode="battle";');
+    W.players.p1.pos = [0.5, 151, 0.5];                       // ロビー
+    c.__eval('Players.p1.stats = StatUtil.copy(STAT_PRESETS.balance);');
+    function buy(cat, key, input) { c.onPlayerBoughtShopItem('p1', cat, key, {}, input); }
+    function stat(k) { return c.__eval('Players.p1.stats.' + k); }
+    buy('Stats', 'stat_atk', '+20');                          // プール0なので増えない
+    check(stat('atk') === 83, tag + 'プール0でステータスが増えた: ' + stat('atk'));
+    buy('Stats', 'stat_hp', '50');                            // 83→50 でプール+33
+    check(stat('hp') === 50, tag + 'ショップで HP=50 に設定できない: ' + stat('hp'));
+    buy('Stats', 'stat_atk', '+20');
+    check(stat('atk') === 103, tag + 'ショップで +20 できない: ' + stat('atk'));
+    buy('Stats', 'stat_atk', '-3');
+    check(stat('atk') === 100, tag + 'ショップで -3 できない: ' + stat('atk'));
+    buy('Stats', 'stat_def', 'abc');
+    check(stat('def') === 84, tag + '不正入力で値が変わった');
+    buy('Stats', 'stat_spa', '9999');
+    check(c.__eval('StatUtil.sum(Players.p1.stats)') <= 500, tag + 'ショップ操作で合計500超過');
+    buy('Stats', 'stat_preset', 'tank : 耐久特化');
+    check(stat('hp') === 190 && stat('spd') === 0, tag + 'プリセット tank が適用されない');
+    check(c.__eval('StatUtil.sum(Players.p1.stats)') === 500, tag + 'プリセット後の合計が500でない');
+    var lab = c.__eval('moveLine(Moves.byId.f_sky)');
+    buy('Moves', 'slot_2', lab);
+    check(c.__eval('Players.p1.slots[2]') === 'f_sky', tag + 'ショップで枠3に f_sky を装備できない');
+    buy('Moves', 'slot_4', c.__eval('moveLine(Moves.byId.f_sky)'));
+    check(c.__eval('Players.p1.slots[4]') === 'f_sky' && c.__eval('Players.p1.slots.filter(function(x){return x==="f_sky";}).length') === 1, tag + '同じ技の入れ替えが働かない');
+    buy('Moves', 'slot_default', undefined);
+    check(c.__eval('Players.p1.slots.join(",")') === c.__eval('Moves.defaultLoadout(Players.p1.type).join(",")'), tag + '標準編成に戻らない');
+    buy('Type', 'type_sel', c.__eval('UI._typeLabel(TYPE_BY_ID.grass)'));
+    check(c.__eval('Players.p1.type') === 'grass', tag + 'ショップでタイプ変更できない');
+    check(c.__eval('Players.p1.slots[0]') === 'g_combo', tag + 'タイプ変更後の標準編成');
+    check((W.shop.p1['Type/type_sel'].customTitle || '').indexOf('くさ') >= 0, tag + 'タイプ変更後にショップ表示が更新されない');
+    /* ロビー限定ゲート(アリーナ内では変更不可) */
+    W.players.p1.pos = [60, 151, 0];
+    buy('Stats', 'stat_hp', '10');
+    check(stat('hp') === 190, tag + 'アリーナでステータスが変更できてしまう');
+    buy('Moves', 'slot_1', c.__eval('moveLine(Moves.byId.f_sky)'));
+    check(c.__eval('Players.p1.slots[1]') !== 'f_sky', tag + 'アリーナで技の編成ができてしまう');
+    buy('Type', 'type_sel', c.__eval('UI._typeLabel(TYPE_BY_ID.fire)'));
+    check(c.__eval('Players.p1.type') === 'grass', tag + 'アリーナでタイプ変更できてしまう');
+    c.onPlayerChat('p1', '!stat atk 5', 'g');
+    check(stat('atk') === 60, tag + 'アリーナで !stat が効いてしまう');
+    buy('Info', 'info_status', undefined);
+    c.onPlayerBoughtShopItem('nobody', 'Stats', 'stat_hp', {}, '5');
+    W.players.p1.pos = [0.5, 151, 0.5];
+    /* ホットバーの固定・復活地点 */
+    check(c.onPlayerMoveInvenItem('p1', 0, 1, 1, 1) === 'preventChange', tag + 'ホットバー移動を禁止していない');
+    var rr = c.onRespawnRequest('p1');
+    check(Array.isArray(rr) && rr.length === 3 && Math.abs(rr[0]) < 2, tag + '復活地点が不正: ' + JSON.stringify(rr));
+
     /* 離脱後の後始末 */
     c.onPlayerLeave('p2');
     delete W.players.p2;
@@ -335,7 +408,7 @@ function run(code) {
       c.__tick(60);
       c.onPlayerClick('p1', true);
       c.onPlayerChat('p1', '!menu', 'g');
-      c.onRespawnPlayer('p1');
+      c.onRespawnRequest('p1');
       c.__tick(60);
       c.onPlayerLeave('p1');
       c.__tick(10);

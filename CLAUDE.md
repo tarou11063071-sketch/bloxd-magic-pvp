@@ -30,7 +30,7 @@ node tools/smoke_test.js   # 既存の dist_world_code.js に対してテスト�
 ## Bloxd.io World Code の制約（守ること）
 
 - **構文は ES2015 まで**。`?.` `??` `import/export` `require` `async/await` `setTimeout/setInterval` `process` `eval` は禁止（`build.js` が検出して失敗させる）。遅延実行は `Sched.at(ms, fn)` を使う。
-- コールバックは**トップレベルの `function` 宣言**で定義（`tick` `onPlayerJoin` `onPlayerLeave` `onPlayerClick` `onRespawnPlayer` `onPlayerChat` `onPlayerDamagingOtherPlayer` `onPlayerChangeBlock` `onPlayerDropItem` `onClose`）。
+- コールバックは**トップレベルへの代入**で定義する(`tick = function (ms) {...}` の形式。公式ドキュメントの書式)。使用中: `tick`(1秒20回) `onPlayerJoin` `onPlayerLeave` `onPlayerClick` `onPlayerBoughtShopItem` `onRespawnRequest`(復活地点の座標配列を返す) `onPlayerChat`(false で非表示) `onPlayerDamagingOtherPlayer`/`onPlayerDamagingMob`(`'preventDamage'`) `onPlayerChangeBlock`(`'preventChange'`) `onPlayerDropItem`(`'preventDrop'`) `onPlayerMove*`/`onPlayerSwapInvenSlots`(`'preventChange'`でホットバー固定) `onClose`。
 - **Bloxd API は `A.*` 経由でのみ呼ぶ**（`api.xxx` の直書きは `A` の中と、`A.has()` で存在確認した場所だけ）。`A.*` は try/catch + 存在確認済みで、未対応APIがあってもワールドは止まらない。
 - **ブロック名・アイテム名・モブ名・エフェクト名・サウンド名は `CFG`(`ITEM`/`MOB`/`EFFECT`/`SOUND`)と `TYPES[].block` に集約**。候補リスト(先頭が第一候補)で、使えなければ次候補へ自動フォールバックする。実在しない名前を直書きしない。
 - 位置・向きは配列 `[x,y,z]`。時間は `Date.now()`(ms)ベース(`U.now()`)。tick数に依存しない。
@@ -47,6 +47,7 @@ Bloxd のメッシュは **物理なし400個 / 描画100個** が上限。`src/
 - **380個(`HARD`)で打ち止め**: 低優先度・古い順に強制削除してから生成。
 - **確実な `deleteEntity`**: `Mesh._kill` が必ず `A.remove()` を呼び、失敗したIDは再試行キューへ(最大5回)。`onClose`/`!clear` で `Mesh.clearAll()`。
 - `prio`: 0=装飾(軽量化時は作られない) / 1=通常 / 2=重要(弾・バリア・拘束の氷)。
+- **入手できたAPIドキュメントに `createEntity` / `deleteEntity` は載っていない**。そのため現状は実質 **ブロック代替描画**（`api.setBlock`/`getBlock` は実在）で動く。`hideDist`・TTL・上限管理はブロック代替でも同じく効く。メッシュエンティティの作成APIが判明したら `A.createMesh` だけ差し替える。
 - エンティティAPIが使えない/不正な場合は自動で**ブロック代替描画**(演出を一時ブロックで表現し、TTLで Air に戻す)に切り替わる。
 - プレイヤー離脱時は `Eng.purge(id)` が `Mesh.clearOwner` / `Sched.clearOwner` 等を呼ぶ。
 
@@ -74,26 +75,34 @@ M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B
 
 - 10タイプ(単タイプ固定・ロビーで変更可)、固有パッシブは `TYPES[].passive`(`02_types.js`)。
 - ステータス6種(HP/攻撃/特攻/魔法/防御/素早さ)を合計500ptで自由配分(`StatUtil`)。いつでもメニューか `!stat`/`!preset` で振り直し。
-- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / 7=ロビー⇄アリーナ / 8=テスト用CTリセット / 9=メニュー。
+- ホットバー: 1〜5=技(右クリックで発動, アイテム個数=残りCT秒) / 6=状態 / 7=ロビー⇄アリーナ / 8=テスト用CTリセット / 9=メニュー(=Bキー画面を開く)。技アイテムはインベントリ操作で動かせない。
 - 素手のダメージは `onPlayerDamagingOtherPlayer` で無効化。ダメージは全て技エンジン経由。ロビー(安全地帯)ではPvPダメージ無し。
 - クールタイムは**技IDごと**に保持（枠入れ替えでの回避を防ぐ）。
 - ダミー/CPUモブの HP は仮想HP(`Mobs`)。プレイヤーの HP は Bloxd の実HPを `Calc.effHP` で換算して増減する。
-- B キー等のキー入力イベントは World Code に無いので、**9番スロットのメニューアイテム + チャット `!menu`** で代替している。
+- **Bキー = ショップ画面をメニューとして使う**（World Code に「キー押下」イベントは無い。Bloxd は標準で B がショップ画面。`createShopItemForPlayer` で項目を作り、`onPlayerBoughtShopItem` の「決定」で反映）。
+  - カテゴリ `Stats`(6ステータス: 数値入力「120」=設定 /「+10」「-5」=増減、プリセット) / `Moves`(5枠×全所持技のドロップダウン) / `Type`(10タイプ) / `Info`(状態・移動・ヘルプ)。
+  - `CFG.MENU_LOBBY_ONLY`(既定 true)で、配分・編成・タイプ変更はロビー(安全地帯)内のみ。アリーナでは拒否メッセージ。
+  - 予備: 9番スロット右クリック / チャット `!menu` で同じショップ画面を開く。ショップAPIが無い環境では `!hotbar` のホットバー型メニューに自動フォールバック。
 
-## 実ワールドで要確認の API（未検証・`A` に局所化済み）
+## API の根拠と、実機で要確認の点
 
-この環境にはオフラインでBloxd実機が無く、以下は公式ドキュメント上の記憶に基づく呼び出し。実ワールドで挙動が違ったら **`A` の該当関数だけ**直せばよい。`!debug` で失敗したAPI名と回数が見える。
+API 仕様は GitHub のコミュニティ版ドキュメント(非公式・古い可能性あり)を読んで合わせた:
+`BlxCode/Bloxd.io-API` の `API Code.md` / `Callbacks.md`、`owcer/Bloxd-Shop-API-Docs` の `SHOP_API.md`。
+ドキュメントで確認できたもの: 各コールバックの形式と戻り値、`applyHealthChange`(**整数のみ**) / `setHealth` / `applyEffect` / `setItemSlot`(`customDisplayName`/`customDescription`) /
+`getSelectedInventorySlotI` / `attemptSpawnMob`(opts.name) / `despawnMob` / `broadcastSound`(位置は `{playerIdOrPos}`) / `sendFlyingMiddleMessage(id, [{str,style}], distance)` /
+`getPlayerFacingInfo` / `getBlockSolidity` / `setBlockRect` / Shop API 一式。
 
-| 関数 | 想定 |
+ドキュメントに無い/不確かで、`A` に局所化してある(失敗しても落ちない。`!debug` で失敗API名と回数が見える):
+
+| 項目 | 状況 |
 |---|---|
-| `A.createMesh` | `api.createEntity(pos, {mesh,blockName,scale,physics:false,hideDist})`。最も不確実。失敗/不正なら自動でブロック代替描画 |
-| `A.hpChange` | `api.applyHealthChange(id, delta, src)` → 無ければ `api.setHealth` |
-| `A.effect` | `api.applyEffect(id, 'Speed'/'Slowness'/'Jump Boost', ms, {inbuiltLevel})` |
-| `A.setItem` | `api.setItemSlot(id, slot, name, amount, {customDisplayName, customDescription})` |
-| `A.selSlot` | `api.getSelectedInventorySlotI(id)` |
-| `A.spawnMob` / `A.remove` | `api.attemptSpawnMob(type,x,y,z,{name})` / `api.deleteEntity` → `api.despawnMob` |
-| `A.sound` | `api.broadcastSound(name, vol, rate, pos)`。名前は `CFG.SOUND` |
-| コールバック戻り値 | `'preventDamage'` / `'preventChange'` / `'preventDrop'`、`onPlayerChat` は `false` でメッセージ抑止 |
+| メッシュエンティティ作成 | `createEntity` はドキュメントに無い → ブロック代替描画で動作 |
+| B キーでショップが開く | 公式ドキュメントでは未確認(ファンWiki情報)。開かない場合は 9番スロット/`!menu` で同じ画面を開ける |
+| ショップ項目 | `image` は `'info-circle'`(ドキュメントの例)を全項目に使用。`canBuy:true`・コスト無しで購入できるかは実機確認 |
+| `applyEffect` の `{inbuiltLevel}` | 効果名 `Speed`/`Slowness`/`Jump Boost` は確認済み。レベル指定のキー名は未確認 |
+| `getMaxHealth` | ドキュメントに無い。無ければ最大HP=100として扱う |
+| モブ名 | `Pig`/`Cow`/`Zombie`/`Draugr Zombie`(候補順に試す。ドキュメントに一覧なし) |
+| サウンド名 | `CFG.SOUND`(`hitHurt`)。失敗した名前は以後スキップ |
 | `CFG.IMPULSE` | `applyImpulse` の体感の強さ。突進/ノックバックが弱い/強いならこの倍率を調整 |
 
 ## 座標とテスト環境
@@ -105,5 +114,5 @@ M({ id:'x_foo', name:'ブレイドオーラ', type:'normal', cat:'phys', rank:'B
 ## スモークテスト(`tools/smoke_test.js`)が見ているもの
 
 相性表100通りを仕様と突き合わせ / 50技の内訳(物理2・特殊1・攻撃魔法1・補助魔法1 ×10タイプ) / ランクCT範囲 /
-全52技の実発動(メッシュ entity・block の両モード) / UI遷移・ステータス合計≤500 / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
+全52技の実発動(メッシュ entity・block の両モード) / ホットバーUI遷移・ステータス合計≤500 / **ショップ(Bキー)経由の配分・編成・タイプ変更とロビー限定ゲート** / メッシュ上限・TTL・hideDist・deleteEntity漏れ /
 API全例外・欠落時にクラッシュしないこと。`Dbg.errors` が1件でもあれば失敗。

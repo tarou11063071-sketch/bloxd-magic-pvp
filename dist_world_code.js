@@ -16,6 +16,8 @@
 var CFG = {
   VERSION: '0.1.0',
   PREFIX: '!',
+  /* ステータス配分・技の編成・タイプ変更をロビー(安全地帯)内に限るか */
+  MENU_LOBBY_ONLY: true,
   TEST_MODE: true,             // true: CTリセット等のテスト用ボタン/コマンドを有効化
 
   /* ロビー(安全地帯)とアリーナの座標。高さは空中に浮かせて地形と干渉させない */
@@ -33,6 +35,12 @@ var CFG = {
 
   /* 衝撃(applyImpulse)の全体倍率。ワールドで手応えが違うならここだけ調整 */
   IMPULSE: 1.0,
+
+  /* ---- ショップUI(Bキー) ---- */
+  SHOP: {
+    IMAGE: 'info-circle',      // ショップタイルのアイコン名(公式ドキュメント記載の例)
+    CAT: { stats: 'Stats', moves: 'Moves', type: 'Type', info: 'Info' }
+  },
 
   /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
   MESH: {
@@ -232,15 +240,20 @@ A.alive = function (id) {
   return h !== null && h > 0;
 };
 
-/* HP増減(delta<0でダメージ)。キル判定の帰属(src)も渡す */
+/* HP増減(delta<0でダメージ)。applyHealthChange は整数のみ受け付けるので丸める。
+ * 戻り値: 倒したか(取得できた場合) */
 A.hpChange = function (id, delta, src) {
+  var amt = Math.round(delta);
+  if (amt === 0) amt = delta < 0 ? -1 : (delta > 0 ? 1 : 0);
+  if (amt === 0) return false;
   if (A.has('applyHealthChange')) {
-    try { api.applyHealthChange(id, delta, src); return; } catch (e) { Dbg.fail('applyHealthChange'); }
+    try { return !!api.applyHealthChange(id, amt, src); } catch (e) { Dbg.fail('applyHealthChange'); }
   }
   var cur = A.health(id);
-  if (cur === null) return;
-  var nv = U.clamp(cur + delta, 0, A.maxHealth(id));
+  if (cur === null) return false;
+  var nv = U.clamp(cur + amt, 0, A.maxHealth(id));
   A.call('setHealth', null, function () { api.setHealth(id, nv, src); });
+  return nv <= 0;
 };
 
 A.effect = function (id, name, ms, level) {
@@ -261,7 +274,7 @@ A.broadcast = function (text, color) {
 A.fly = function (id, text, color, ms) {
   if (A.has('sendFlyingMiddleMessage')) {
     try {
-      api.sendFlyingMiddleMessage(id, [{ str: text, style: { color: color || '#ffffff' } }], ms || 900);
+      api.sendFlyingMiddleMessage(id, [{ str: text, style: { color: color || '#ffffff' } }], 0);
       return;
     } catch (e) { Dbg.fail('sendFlyingMiddleMessage'); }
   }
@@ -326,7 +339,7 @@ A.sound = function (kind, pos, vol, rate) {
   for (var i = 0; i < cands.length; i++) {
     var n = cands[i];
     if (_soundDead[n]) continue;
-    try { api.broadcastSound(n, vol || 1, rate || 1, pos); return; }
+    try { api.broadcastSound(n, vol || 1, rate || 1, pos ? { playerIdOrPos: pos } : undefined); return; }
     catch (e) { _soundDead[n] = true; Dbg.fail('broadcastSound:' + n); }
   }
 };
@@ -347,17 +360,40 @@ A.spawnMob = function (kind, pos, name) {
   return null;
 };
 
-/* エンティティ/モブの確実な削除 */
+/* エンティティ/モブの確実な削除。ドキュメント上は despawnMob(mobId) が公式。deleteEntity は有れば使う */
 A.remove = function (id) {
   var ok = false;
-  if (A.has('deleteEntity')) { try { api.deleteEntity(id); ok = true; } catch (e) { Dbg.fail('deleteEntity'); } }
-  if (!ok && A.has('despawnMob')) { try { api.despawnMob(id); ok = true; } catch (e2) { Dbg.fail('despawnMob'); } }
+  if (A.has('despawnMob')) { try { api.despawnMob(id); ok = true; } catch (e) { Dbg.fail('despawnMob'); } }
+  if (!ok && A.has('deleteEntity')) { try { api.deleteEntity(id); ok = true; } catch (e2) { Dbg.fail('deleteEntity'); } }
   return ok;
 };
 
+/* 固体判定(getBlockSolidity があれば優先) */
+A.solidAt = function (x, y, z) {
+  if (A.has('getBlockSolidity')) {
+    try { return !!api.getBlockSolidity(x, y, z); } catch (e) { Dbg.fail('getBlockSolidity'); }
+  }
+  var b = A.block(x, y, z);
+  return b !== 'Air' && b !== 'Water' && b !== 'Lava';
+};
+
+/* ---- ショップ(Bキーで開く標準ショップ画面をメニューとして使う) ---- */
+A.shopCategory = function (cat, cfg) {
+  A.call('configureShopCategory', null, function () { api.configureShopCategory(cat, cfg); });
+};
+A.shopItem = function (id, cat, key, item) {
+  return A.call('createShopItemForPlayer', false, function () { api.createShopItemForPlayer(id, cat, key, item); return true; });
+};
+A.openShop = function (id, toggle) {
+  return A.call('openShop', false, function () { api.openShop(id, !!toggle); return true; });
+};
+A.shopInfo = function (id, text) {
+  A.call('sendOverShopInfo', null, function () { api.sendOverShopInfo(id, text); });
+};
+
 /* メッシュエンティティ生成。
- * 【要確認ポイント】実ワールドでシグネチャが異なる場合はこの1関数だけ直す。
- * 失敗/不正な戻り値は 03_mesh_mgr.js が検知して自動的にブロック代替描画へ切り替える。 */
+ * 【注意】入手できた API ドキュメントに createEntity は載っていない(メッシュエンティティの作成APIは不明)。
+ * 無い環境では自動的にブロック代替描画になる。専用APIが分かったらこの1関数だけ差し替える。 */
 A.createMesh = function (spec) {
   if (!A.has('createEntity')) return null;
   return api.createEntity(spec.pos, {
@@ -1011,7 +1047,7 @@ Msg.forget = function (id) {
  * Eng: 空間クエリ / スナップショット
  * ------------------------------------------------------------------- */
 var Eng = {
-  last: 0, stamp: 0, tickN: 0, slowAt: 0,
+  last: 0, stamp: 0, tickN: 0, slowAt: 0, effAt: 0,
   players: [], snap: [], snapById: {}
 };
 
@@ -1125,8 +1161,7 @@ Eng.aimAssist = function (src, origin, dir, range, cosMin) {
 Eng.solid = function (x, y, z) {
   var fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
   if (Mesh.isFxCell(fx, fy, fz)) return false;
-  var b = A.block(fx, fy, fz);
-  return b !== 'Air' && b !== 'Water' && b !== 'Lava';
+  return A.solidAt(fx, fy, fz);
 };
 
 /* 上から下へ走査して足場の上面Yを返す */
@@ -1198,9 +1233,9 @@ Combat.toReal = function (id, pts) {
 
 Combat.applyDamage = function (id, pts, src, mvName) {
   if (Players[id]) {
-    A.hpChange(id, -Combat.toReal(id, pts), src);
+    var killed = A.hpChange(id, -Combat.toReal(id, pts), src);
     var h = A.health(id);
-    if (h !== null && h <= 0) Combat.announceKill(src, id, mvName);
+    if (killed || (h !== null && h <= 0)) Combat.announceKill(src, id, mvName);
   } else {
     Mobs.hurt(id, pts, src, mvName);
   }
@@ -1981,7 +2016,10 @@ Eng.slowUpdate = function () {
     }
   }
   /* 効果の付け直しは3秒に1回 */
-  if ((Eng.tickN % 90) < 30) for (var id2 in Players) Eng.applyEffects(id2);
+  if (U.now() - Eng.effAt >= 3000) {
+    Eng.effAt = U.now();
+    for (var id2 in Players) Eng.applyEffects(id2);
+  }
 };
 
 Eng.update = function () {
@@ -2178,11 +2216,14 @@ Moves.defaultLoadout = function (type) {
 // ======================== 06_ui.js ========================
 /* =====================================================================
  * 特殊・魔法PvP  06_ui.js
- *   ホットバー型メニューUI / ステータス振り / 技編成 / タイプ選択 / チャットコマンド
+ *   メニューUI: ステータス振り / 技編成 / タイプ選択 / チャットコマンド
  *
- * World Code にはキー入力イベントが無いので、Bloxd で確実に動く方式にしている:
- *   ・ホットバーのアイテム自体がボタン（選択して右クリック）
- *   ・戦闘中はスロット9(メニュー)を右クリック、または チャット !menu でどこからでも開く
+ * 【Bキー】World Code には「キーが押された」イベントが無い。しかし Bloxd では B キーで
+ *   標準のショップ画面が開く。そこで Shop API(createShopItemForPlayer / onPlayerBoughtShopItem)
+ *   でショップ画面そのものをメニューにしている（数値入力・ドロップダウンつき）。
+ *     B キー → [ステータス] [技の編成] [タイプ] [情報] タブ
+ *   予備: 9番スロット右クリック / チャット !menu でも同じ画面を開く。
+ *   ホットバー型メニュー(!hotbar)は、ショップAPIが使えない環境向けのフォールバック。
  *   モード: battle / main / stats / loadout / type
  * ===================================================================== */
 
@@ -2192,6 +2233,15 @@ var Loadout = {};
 var UI_FILTERS = ['all'].concat(TYPE_IDS).concat(['phys', 'spec', 'atkMagic', 'support']);
 var UI_STEPS = [1, 5, 10, 25];
 var UI_PER_PAGE = 5;
+
+/* ロビー限定ゲート */
+UI.editOk = function (id, what) {
+  if (CFG.MENU_LOBBY_ONLY && !Game.inLobby(id)) {
+    A.fly(id, what + 'はロビー(安全地帯)で変更できる  → !lobby', '#ff9a9a', 1400);
+    return false;
+  }
+  return true;
+};
 
 UI.filterName = function (f) {
   if (f === 'all') return '全ての技';
@@ -2258,7 +2308,7 @@ UI.renderBattle = function (P) {
   UI.put(P, 6, CFG.ITEM.warp, 1, '移動: ロビー⇄アリーナ', '右クリックで今と反対側へ転送');
   if (CFG.TEST_MODE) UI.put(P, 7, CFG.ITEM.ui, 1, '[テスト] CTを全てリセット', '右クリックで全技のクールタイムを0に');
   else A.clearSlot(P.id, 7);
-  UI.put(P, CFG.MENU_SLOT, CFG.ITEM.menu, 1, 'メニュー (右クリック)', 'ステータス振り / 技編成 / タイプ選択');
+  UI.put(P, CFG.MENU_SLOT, CFG.ITEM.menu, 1, 'メニュー (Bキー / 右クリック)', 'ステータス配分 / 技の編成 / タイプ選択');
   A.clearSlot(P.id, 9);
 };
 
@@ -2380,7 +2430,7 @@ UI.click = function (id, slot) {
 
   if (m === 'battle') {
     if (slot >= 0 && slot < CFG.SKILL_SLOTS) { Eng.cast(id, slot); return; }
-    if (slot === CFG.MENU_SLOT) { UI.setMode(P, 'main'); return; }
+    if (slot === CFG.MENU_SLOT) { UI.openMenu(id); return; }
     if (slot === 5) { UI.printStatus(id); return; }
     if (slot === 6) { Game.toggleZone(id); return; }
     if (slot === 7 && CFG.TEST_MODE) { P.cd = {}; UI.render(P); A.fly(id, 'CTをリセット', '#9fd0ff'); return; }
@@ -2401,6 +2451,7 @@ UI.click = function (id, slot) {
 
   if (m === 'stats') {
     if (slot >= 0 && slot < STAT_KEYS.length) {
+      if (!UI.editOk(id, 'ステータス変更')) return;
       var d = StatUtil.add(P.stats, STAT_KEYS[slot], P.ui.sign * UI_STEPS[P.ui.step]);
       if (d === 0) A.fly(id, P.ui.sign > 0 ? '増やせない(プール不足/上限' + CFG.STAT_MAX + ')' : 'これ以上減らせない', '#ff9a9a', 700);
       Eng.applyEffects(id);
@@ -2415,6 +2466,7 @@ UI.click = function (id, slot) {
     if (slot >= 0 && slot < UI_PER_PAGE) {
       var mv = UI.moveList(P)[P.ui.page * UI_PER_PAGE + slot];
       if (!mv) return;
+      if (!UI.editOk(id, '技の編成')) return;
       if (Loadout.equip(P, P.ui.target, mv.id)) {
         A.fly(id, '枠' + (P.ui.target + 1) + ' に ' + mv.name + ' を装備', TYPE_BY_ID[mv.type].color, 800);
         P.ui.target = (P.ui.target + 1) % CFG.SKILL_SLOTS;
@@ -2454,8 +2506,9 @@ UI.setType = function (P, typeId) {
 UI.printHelp = function (id) {
   var lines = [
     '== 特殊・魔法PvP ヘルプ ==',
-    '1〜5番=技(右クリックで発動) / 9番=メニュー。技は威力・範囲・CTが違う。',
-    '!menu メニュー  !status 状態  !stat <hp|atk|spa|mag|def|spd> <値>  !preset <balance|phys|spec|magic|tank|speed>',
+    '1〜5番=技(選んで右クリックで発動)。★Bキー(ショップ画面)でステータス配分・技の編成・タイプ変更。',
+    '!menu = Bキーと同じ画面 / !hotbar = ホットバー型メニュー(予備)' + (CFG.MENU_LOBBY_ONLY ? ' / 変更はロビーで' : ''),
+    '!status 状態  !stat <hp|atk|spa|mag|def|spd> <値>  !preset <balance|phys|spec|magic|tank|speed>',
     '!type <タイプ名>  !moves [タイプ/種別]  !equip <枠1-5> <技ID>  !lobby  !arena',
     '合計' + CFG.STAT_TOTAL + 'ptを6ステータスに自由配分。タイプ一致の技は威力1.5倍、相性は抜群2倍/半減0.5倍(無効なし)。'
   ];
@@ -2504,12 +2557,14 @@ UI.chat = function (id, text) {
   var args = text.slice(1).trim().split(/\s+/), cmd = (args.shift() || '').toLowerCase();
 
   if (cmd === 'help' || cmd === 'h') UI.printHelp(id);
-  else if (cmd === 'menu' || cmd === 'm') UI.setMode(P, P.ui.mode === 'main' ? 'battle' : 'main');
+  else if (cmd === 'menu' || cmd === 'm') UI.openMenu(id);
+  else if (cmd === 'hotbar') UI.setMode(P, P.ui.mode === 'battle' ? 'main' : 'battle');
   else if (cmd === 'status' || cmd === 's') UI.printStatus(id);
   else if (cmd === 'stat') {
     if (args.length >= 2) {
       var k = args[0].toLowerCase(), v = parseInt(args[1], 10);
       if (STAT_KEYS.indexOf(k) < 0 || isNaN(v)) { A.msg(id, '使い方: !stat <hp|atk|spa|mag|def|spd> <値>', '#ff9a9a'); }
+      else if (!UI.editOk(id, 'ステータス変更')) { /* ロビー限定 */ }
       else {
         StatUtil.set(P.stats, k, v);
         Eng.applyEffects(id);
@@ -2519,7 +2574,8 @@ UI.chat = function (id, text) {
     } else UI.printStatus(id);
   }
   else if (cmd === 'preset') {
-    if (StatUtil.applyPreset(P.stats, (args[0] || '').toLowerCase())) {
+    if (!UI.editOk(id, 'ステータス変更')) { /* ロビー限定 */ }
+    else if (StatUtil.applyPreset(P.stats, (args[0] || '').toLowerCase())) {
       Eng.applyEffects(id);
       A.msg(id, 'プリセット適用: ' + args[0], '#ffffff');
       UI.printStatus(id);
@@ -2537,6 +2593,7 @@ UI.chat = function (id, text) {
   else if (cmd === 'equip') {
     var sl = parseInt(args[0], 10) - 1;
     if (!(sl >= 0 && sl < CFG.SKILL_SLOTS) || !args[1]) A.msg(id, '使い方: !equip <枠1-5> <技ID>  (IDは !moves で確認)', '#ff9a9a');
+    else if (!UI.editOk(id, '技の編成')) { /* ロビー限定 */ }
     else if (!Loadout.equip(P, sl, args[1])) A.msg(id, '技IDが不明/未所持: ' + args[1], '#ff9a9a');
     else { A.msg(id, '枠' + (sl + 1) + ' に ' + Moves.byId[args[1]].name, '#ffffff'); UI.render(P); }
   }
@@ -2554,6 +2611,162 @@ UI.chat = function (id, text) {
   }
   else A.msg(id, '不明なコマンド。!help で一覧', '#ff9a9a');
   return true;
+};
+
+
+/* =====================================================================
+ * Bキー = ショップ画面メニュー (Shop API)
+ *   カテゴリ: Stats(ステータス配分) / Moves(技の編成) / Type(タイプ) / Info(情報・移動)
+ *   購入(=決定ボタン)で onPlayerBoughtShopItem が呼ばれ、入力値を反映する。コストは無し。
+ * ===================================================================== */
+var SHOP_PRESET_LABEL = {
+  balance: 'balance : 均等', phys: 'phys : 物理特化', spec: 'spec : 特殊特化',
+  magic: 'magic : 魔法特化', tank: 'tank : 耐久特化', speed: 'speed : 素早さ重視'
+};
+
+UI.shopReady = false;
+
+UI.shopInit = function () {
+  if (UI.shopReady || !A.has('createShopItemForPlayer')) return;
+  UI.shopReady = true;
+  var C = CFG.SHOP.CAT;
+  A.shopCategory(C.stats, { customTitle: 'ステータス配分', sortPriority: 40, description: '合計' + CFG.STAT_TOTAL + 'ptを自由に配分' });
+  A.shopCategory(C.moves, { customTitle: '技の編成', sortPriority: 30, description: '所持技から5枠にセット' });
+  A.shopCategory(C.type,  { customTitle: 'タイプ', sortPriority: 20, description: 'タイプを選ぶ(ロビーのみ)' });
+  A.shopCategory(C.info,  { customTitle: '情報・移動', sortPriority: 10, description: '状態確認 / ロビー⇄アリーナ' });
+};
+
+UI.shopSupported = function () { return UI.shopReady && A.has('openShop'); };
+
+/* メニューを開く: Bキーと同じショップ画面。使えない環境ではホットバー型にフォールバック */
+UI.openMenu = function (id) {
+  var P = Players[id];
+  if (!P) return;
+  if (UI.shopSupported()) {
+    UI.shopBuild(P);
+    if (A.openShop(id, true)) return;
+  }
+  UI.setMode(P, P.ui.mode === 'battle' ? 'main' : 'battle');
+};
+
+UI._typeLabel = function (T) { return T.name + '（' + T.passive.desc + '）'; };
+
+/* P のショップ項目を(再)生成。only を指定するとそのカテゴリのみ */
+UI.shopBuild = function (P, only) {
+  if (!UI.shopReady) return;
+  var id = P.id, C = CFG.SHOP.CAT, img = CFG.SHOP.IMAGE, i, k;
+  var gate = CFG.MENU_LOBBY_ONLY ? '\n※ ロビー(安全地帯)でのみ変更できます' : '';
+
+  if (!only || only === C.stats) {
+    var pool = StatUtil.pool(P.stats);
+    for (i = 0; i < STAT_KEYS.length; i++) {
+      k = STAT_KEYS[i];
+      A.shopItem(id, C.stats, 'stat_' + k, {
+        image: img, customTitle: STAT_LABEL[k] + ' : ' + P.stats[k], sortPriority: 100 - i, canBuy: true,
+        buyButtonText: '設定',
+        description: STAT_HELP[k] + '\n残りプール ' + pool + 'pt / 合計' + CFG.STAT_TOTAL + 'pt (1つ最大' + CFG.STAT_MAX + ')\n' +
+          '入力: 「120」=その値にする / 「+10」「-5」=増減' + gate,
+        userInput: { type: 'text', placeholderText: '例: 120 / +10 / -5' }
+      });
+    }
+    A.shopItem(id, C.stats, 'stat_preset', {
+      image: img, customTitle: 'プリセット', sortPriority: 50, canBuy: true, buyButtonText: '適用',
+      description: '6つの配分をまとめて切り替え\n現在: ' + STAT_KEYS.map(function (x) { return STAT_LABEL[x] + P.stats[x]; }).join(' ') + gate,
+      userInput: { type: 'dropdown', dropdownOptions: Object.keys(STAT_PRESETS).map(function (n) { return SHOP_PRESET_LABEL[n]; }) }
+    });
+  }
+
+  if (!only || only === C.moves) {
+    var opts = P.moves.map(function (mid) { return moveLine(Moves.byId[mid]); });
+    for (i = 0; i < CFG.SKILL_SLOTS; i++) {
+      var mv = P.slots[i] ? Moves.byId[P.slots[i]] : null;
+      A.shopItem(id, C.moves, 'slot_' + i, {
+        image: img, customTitle: '枠' + (i + 1) + ' : ' + (mv ? mv.name + ' [' + mv.rank + ']' : '(空)'), sortPriority: 100 - i, canBuy: true,
+        buyButtonText: '装備',
+        description: (mv ? moveLine(mv) + '\n' + mv.desc : '技が未設定') + '\n↓ 下のリストから技を選んで「装備」(同じ技が他の枠にあれば入れ替え)' + gate,
+        userInput: { type: 'dropdown', dropdownOptions: opts }
+      });
+    }
+    A.shopItem(id, C.moves, 'slot_default', {
+      image: img, customTitle: 'タイプ標準の5技に戻す', sortPriority: 10, canBuy: true, buyButtonText: '実行',
+      description: TYPE_BY_ID[P.type].name + 'タイプの標準編成にリセット' + gate
+    });
+  }
+
+  if (!only || only === C.type) {
+    var T = TYPE_BY_ID[P.type];
+    A.shopItem(id, C.type, 'type_sel', {
+      image: img, customTitle: 'タイプ : ' + T.name, sortPriority: 100, canBuy: true, buyButtonText: '決定',
+      description: '現在のパッシブ【' + T.passive.name + '】' + T.passive.desc + '\nタイプ一致の技は威力1.5倍。変更すると技の編成もそのタイプの標準になる\n※ ロビーでのみ変更できます',
+      userInput: { type: 'dropdown', dropdownOptions: TYPES.map(UI._typeLabel) }
+    });
+  }
+
+  if (!only || only === C.info) {
+    A.shopItem(id, C.info, 'info_status', { image: img, customTitle: '現在の状態をチャットに表示', sortPriority: 100, canBuy: true, buyButtonText: '表示',
+      description: 'タイプ・ステータス・5枠の技を表示' });
+    A.shopItem(id, C.info, 'info_warp', { image: img, customTitle: 'ロビー ⇄ アリーナ 移動', sortPriority: 90, canBuy: true, buyButtonText: '移動',
+      description: 'ロビーは安全地帯、アリーナはダミーとCPUモブで試し撃ち' });
+    A.shopItem(id, C.info, 'info_help', { image: img, customTitle: '遊び方 / コマンド', sortPriority: 80, canBuy: true, buyButtonText: '表示', description: 'チャットにヘルプを表示' });
+    if (CFG.TEST_MODE) {
+      A.shopItem(id, C.info, 'info_cd', { image: img, customTitle: '[テスト] CTを全てリセット', sortPriority: 10, canBuy: true, buyButtonText: '実行', description: '全技のクールタイムを0に' });
+    }
+  }
+};
+
+/* 購入(=決定)時の処理。結果はショップ画面上にメッセージ表示 */
+UI.shopBought = function (id, cat, key, item, input) {
+  var P = Players[id];
+  if (!P) return;
+  var C = CFG.SHOP.CAT, res = null, text = String(input === undefined || input === null ? '' : input).trim(), i, k;
+
+  if (cat === C.stats) {
+    if (!UI.editOk(id, 'ステータス変更')) res = 'ロビーで変更してください';
+    else if (key === 'stat_preset') {
+      var pn = text.split(':')[0].trim();
+      if (StatUtil.applyPreset(P.stats, pn)) res = 'プリセット「' + pn + '」を適用';
+      else res = 'プリセットを選んでください';
+    } else if (key.indexOf('stat_') === 0) {
+      k = key.slice(5);
+      if (STAT_KEYS.indexOf(k) < 0) res = '不明なステータス';
+      else if (!/^[+-]?\d+$/.test(text)) res = '数値を入力してください (例: 120 / +10 / -5)';
+      else {
+        var n = parseInt(text, 10), rel = (text.charAt(0) === '+' || text.charAt(0) === '-');
+        var d = rel ? StatUtil.add(P.stats, k, n) : StatUtil.set(P.stats, k, n);
+        res = STAT_LABEL[k] + ' = ' + P.stats[k] + (d === 0 ? '（変化なし: 残りプール不足か上下限）' : '') + ' / 残りプール ' + StatUtil.pool(P.stats);
+      }
+    }
+    Eng.applyEffects(id);
+    UI.shopBuild(P, C.stats);
+  }
+  else if (cat === C.moves) {
+    if (!UI.editOk(id, '技の編成')) res = 'ロビーで変更してください';
+    else if (key === 'slot_default') { Loadout.setDefault(P); res = '標準編成に戻した'; }
+    else if (key.indexOf('slot_') === 0) {
+      var slot = parseInt(key.slice(5), 10), found = null;
+      for (i = 0; i < P.moves.length; i++) if (moveLine(Moves.byId[P.moves[i]]) === text) found = P.moves[i];
+      if (!found) res = '技をリストから選んでください';
+      else if (Loadout.equip(P, slot, found)) res = '枠' + (slot + 1) + ' に ' + Moves.byId[found].name + ' を装備';
+    }
+    UI.shopBuild(P, C.moves);
+    if (P.ui.mode === 'battle') UI.renderBattle(P);
+  }
+  else if (cat === C.type) {
+    var tid = null;
+    TYPES.forEach(function (T) { if (UI._typeLabel(T) === text) tid = T.id; });
+    if (!Game.inLobby(id)) res = 'タイプ変更はロビーでのみ可能';
+    else if (!tid) res = 'タイプを選んでください';
+    else { UI.setType(P, tid); res = TYPE_BY_ID[tid].name + 'タイプに決定'; }
+    UI.shopBuild(P);
+    if (P.ui.mode === 'battle') UI.renderBattle(P);
+  }
+  else if (cat === C.info) {
+    if (key === 'info_status') { UI.printStatus(id); res = 'チャットに表示した'; }
+    else if (key === 'info_warp') { Game.toggleZone(id); res = '移動した'; }
+    else if (key === 'info_help') { UI.printHelp(id); res = 'チャットに表示した'; }
+    else if (key === 'info_cd' && CFG.TEST_MODE) { P.cd = {}; UI.render(P); res = 'CTをリセット'; }
+  }
+  if (res) { A.shopInfo(id, res); A.msg(id, '[メニュー] ' + res, '#cfe8ff'); }
 };
 
 // ======================== 07_main.js ========================
@@ -2575,6 +2788,7 @@ Game.ensureInit = function () {
   if (Game.inited) return;
   Game.inited = true;
   Mesh.init();
+  UI.shopInit();
   Game.names.lobby = A.blockOk('Marble') ? 'Marble' : 'Stone';
   Game.names.rim = A.blockOk('Glass') ? 'Glass' : 'Stone';
   Game.names.inner = A.blockOk('Cobblestone') ? 'Cobblestone' : 'Stone';
@@ -2772,29 +2986,31 @@ Game.watch = function () {
 
 /* ---------------------------------------------------------------------
  * Bloxd コールバック
+ *   World Code のコールバックは「代入」で定義する(tick = (ms) => {} の形式)。tick は 1秒20回。
  * ------------------------------------------------------------------- */
-function onPlayerJoin(playerId, fromGameReset) {
+onPlayerJoin = function (playerId, fromGameReset) {
   safe(function () {
     Game.ensureInit();
     var P = Game.newPlayer(playerId);
     Game.toLobby(playerId);
     if (!Game.built && !Game.building && Game.tries === 0) Game.queueBuild();
     UI.render(P);
+    UI.shopBuild(P);
     Eng.applyEffects(playerId);
-    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まずタイプを選んでください（ホットバーの1〜5番を右クリック）', '#ffe070');
-    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / メニュー=9番 or チャット !menu / ヘルプ=!help', '#cfe8ff');
-    A.msg(playerId, 'ロビーは安全地帯。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
+    A.msg(playerId, '★ 特殊・魔法PvP へようこそ！ まず B キーでメニューを開き、タイプを選んでください', '#ffe070');
+    A.msg(playerId, '操作: 技=1〜5番を選んで右クリック / Bキー(or 9番 or !menu)=ステータス配分・技の編成・タイプ変更 / !help', '#cfe8ff');
+    A.msg(playerId, 'ロビーは安全地帯(ここで配分・編成を変更)。橋を渡るとアリーナ（10タイプのダミーとCPUモブで試し撃ち）。!arena で直行', '#cfe8ff');
   }, null, 'onPlayerJoin');
-}
+};
 
-function onPlayerLeave(playerId) {
+onPlayerLeave = function (playerId, serverIsShuttingDown) {
   safe(function () {
     Eng.purge(playerId);
     delete Players[playerId];
   }, null, 'onPlayerLeave');
-}
+};
 
-function onPlayerClick(playerId, wasAltClick) {
+onPlayerClick = function (playerId, wasAltClick) {
   safe(function () {
     if (!wasAltClick) return;
     var P = Players[playerId];
@@ -2804,41 +3020,59 @@ function onPlayerClick(playerId, wasAltClick) {
     P.lastClick = t;
     UI.click(playerId, A.selSlot(playerId));
   }, null, 'onPlayerClick');
-}
+};
 
-function onRespawnPlayer(playerId) {
-  safe(function () { Game.afterRespawn(playerId); }, null, 'onRespawnPlayer');
-}
+/* Bキーのショップ画面で「決定」が押された */
+onPlayerBoughtShopItem = function (playerId, categoryKey, itemKey, item, userInput) {
+  safe(function () { UI.shopBought(playerId, categoryKey, itemKey, item, userInput); }, null, 'onPlayerBoughtShopItem');
+};
+
+/* 死亡後の復活地点はロビー(座標配列を返す) */
+onRespawnRequest = function (playerId) {
+  var L = CFG.LOBBY;
+  safe(function () { if (Players[playerId]) { Eng.purge(playerId); Game.resetStatus(playerId); } }, null, 'onRespawnRequest');
+  return [L.x + 0.5, L.y + 1, L.z + 0.5];
+};
 
 /* 素手/アイテム攻撃のダメージは無効化（ダメージは全て技エンジン経由） */
-function onPlayerDamagingOtherPlayer(attackingPlayer, damagedPlayer, damageDealt, withItem) {
+onPlayerDamagingOtherPlayer = function (attackingPlayer, damagedPlayer, damageDealt, withItem, bodyPartHit, damagerDbId) {
   return 'preventDamage';
-}
+};
+onPlayerDamagingMob = function (playerId, mobId, damageDealt, withItem) {
+  return 'preventDamage';
+};
 
-function onPlayerChat(playerId, chatMessage, channelName) {
+onPlayerChat = function (playerId, chatMessage, channelName) {
   var handled = safe(function () { return UI.chat(playerId, chatMessage); }, false, 'onPlayerChat');
-  if (handled) return false;
-}
+  if (handled) return false;            // コマンドはチャットに流さない
+};
 
-/* ワールド保護: ブロック破壊/設置/アイテムドロップを禁止 */
-function onPlayerChangeBlock(playerId, x, y, z, fromBlock, toBlock) { return 'preventChange'; }
-function onPlayerDropItem(playerId, itemName) { return 'preventDrop'; }
+/* ワールド保護: ブロック破壊/設置/ドロップを禁止 */
+onPlayerChangeBlock = function (playerId, x, y, z, fromBlock, toBlock) { return 'preventChange'; };
+onPlayerDropItem = function (playerId, x, y, z, itemName, itemAmount, fromIdx) { return 'preventDrop'; };
 
-function onClose() {
+/* ホットバーの技アイテムを動かせないようにする */
+onPlayerMoveItemOutOfInventory = function () { return 'preventChange'; };
+onPlayerMoveInvenItem = function () { return 'preventChange'; };
+onPlayerMoveItemIntoIdxs = function () { return 'preventChange'; };
+onPlayerSwapInvenSlots = function () { return 'preventChange'; };
+onPlayerMoveInvenItemWithAmt = function () { return 'preventChange'; };
+
+onClose = function (serverIsShuttingDown) {
   safe(Mesh.clearAll, null, 'onClose');
-}
+};
 
-function tick() {
+tick = function (ms) {
   Game.ensureInit();
   var t = U.now();
   safe(Game.buildStep, null, 'buildStep');
   Eng.update();
   Game.watchN++;
-  if (Game.watchN % 10 === 0) safe(Game.watch, null, 'watch');
+  if (Game.watchN % 6 === 0) safe(Game.watch, null, 'watch');
   if (t - Game.lastCdSync >= 500) { Game.lastCdSync = t; safe(UI.syncCooldowns, null, 'syncCd'); }
-  /* アイテム移動などでホットバーが崩れても5秒ごとに復元 */
+  /* ホットバーが崩れても5秒ごとに復元 */
   if (t - Game.lastHotbar >= 5000) {
     Game.lastHotbar = t;
     for (var id in Players) if (Players[id].ui.mode === 'battle') safe(function () { UI.renderBattle(Players[id]); }, null, 'hotbar');
   }
-}
+};

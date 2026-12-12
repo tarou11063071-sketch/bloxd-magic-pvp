@@ -161,7 +161,7 @@ Msg.forget = function (id) {
  * Eng: 空間クエリ / スナップショット
  * ------------------------------------------------------------------- */
 var Eng = {
-  last: 0, stamp: 0, tickN: 0, slowAt: 0,
+  last: 0, stamp: 0, tickN: 0, slowAt: 0, effAt: 0,
   players: [], snap: [], snapById: {}
 };
 
@@ -275,8 +275,7 @@ Eng.aimAssist = function (src, origin, dir, range, cosMin) {
 Eng.solid = function (x, y, z) {
   var fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
   if (Mesh.isFxCell(fx, fy, fz)) return false;
-  var b = A.block(fx, fy, fz);
-  return b !== 'Air' && b !== 'Water' && b !== 'Lava';
+  return A.solidAt(fx, fy, fz);
 };
 
 /* 上から下へ走査して足場の上面Yを返す */
@@ -348,9 +347,9 @@ Combat.toReal = function (id, pts) {
 
 Combat.applyDamage = function (id, pts, src, mvName) {
   if (Players[id]) {
-    A.hpChange(id, -Combat.toReal(id, pts), src);
+    var killed = A.hpChange(id, -Combat.toReal(id, pts), src);
     var h = A.health(id);
-    if (h !== null && h <= 0) Combat.announceKill(src, id, mvName);
+    if (killed || (h !== null && h <= 0)) Combat.announceKill(src, id, mvName);
   } else {
     Mobs.hurt(id, pts, src, mvName);
   }
@@ -1131,7 +1130,10 @@ Eng.slowUpdate = function () {
     }
   }
   /* 効果の付け直しは3秒に1回 */
-  if ((Eng.tickN % 90) < 30) for (var id2 in Players) Eng.applyEffects(id2);
+  if (U.now() - Eng.effAt >= 3000) {
+    Eng.effAt = U.now();
+    for (var id2 in Players) Eng.applyEffects(id2);
+  }
 };
 
 Eng.update = function () {

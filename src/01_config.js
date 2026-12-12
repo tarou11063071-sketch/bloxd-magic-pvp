@@ -11,6 +11,8 @@
 var CFG = {
   VERSION: '0.1.0',
   PREFIX: '!',
+  /* ステータス配分・技の編成・タイプ変更をロビー(安全地帯)内に限るか */
+  MENU_LOBBY_ONLY: true,
   TEST_MODE: true,             // true: CTリセット等のテスト用ボタン/コマンドを有効化
 
   /* ロビー(安全地帯)とアリーナの座標。高さは空中に浮かせて地形と干渉させない */
@@ -28,6 +30,12 @@ var CFG = {
 
   /* 衝撃(applyImpulse)の全体倍率。ワールドで手応えが違うならここだけ調整 */
   IMPULSE: 1.0,
+
+  /* ---- ショップUI(Bキー) ---- */
+  SHOP: {
+    IMAGE: 'info-circle',      // ショップタイルのアイコン名(公式ドキュメント記載の例)
+    CAT: { stats: 'Stats', moves: 'Moves', type: 'Type', info: 'Info' }
+  },
 
   /* ---- メッシュ管理(03_mesh_mgr.js) ---- */
   MESH: {
@@ -227,15 +235,20 @@ A.alive = function (id) {
   return h !== null && h > 0;
 };
 
-/* HP増減(delta<0でダメージ)。キル判定の帰属(src)も渡す */
+/* HP増減(delta<0でダメージ)。applyHealthChange は整数のみ受け付けるので丸める。
+ * 戻り値: 倒したか(取得できた場合) */
 A.hpChange = function (id, delta, src) {
+  var amt = Math.round(delta);
+  if (amt === 0) amt = delta < 0 ? -1 : (delta > 0 ? 1 : 0);
+  if (amt === 0) return false;
   if (A.has('applyHealthChange')) {
-    try { api.applyHealthChange(id, delta, src); return; } catch (e) { Dbg.fail('applyHealthChange'); }
+    try { return !!api.applyHealthChange(id, amt, src); } catch (e) { Dbg.fail('applyHealthChange'); }
   }
   var cur = A.health(id);
-  if (cur === null) return;
-  var nv = U.clamp(cur + delta, 0, A.maxHealth(id));
+  if (cur === null) return false;
+  var nv = U.clamp(cur + amt, 0, A.maxHealth(id));
   A.call('setHealth', null, function () { api.setHealth(id, nv, src); });
+  return nv <= 0;
 };
 
 A.effect = function (id, name, ms, level) {
@@ -256,7 +269,7 @@ A.broadcast = function (text, color) {
 A.fly = function (id, text, color, ms) {
   if (A.has('sendFlyingMiddleMessage')) {
     try {
-      api.sendFlyingMiddleMessage(id, [{ str: text, style: { color: color || '#ffffff' } }], ms || 900);
+      api.sendFlyingMiddleMessage(id, [{ str: text, style: { color: color || '#ffffff' } }], 0);
       return;
     } catch (e) { Dbg.fail('sendFlyingMiddleMessage'); }
   }
@@ -321,7 +334,7 @@ A.sound = function (kind, pos, vol, rate) {
   for (var i = 0; i < cands.length; i++) {
     var n = cands[i];
     if (_soundDead[n]) continue;
-    try { api.broadcastSound(n, vol || 1, rate || 1, pos); return; }
+    try { api.broadcastSound(n, vol || 1, rate || 1, pos ? { playerIdOrPos: pos } : undefined); return; }
     catch (e) { _soundDead[n] = true; Dbg.fail('broadcastSound:' + n); }
   }
 };
@@ -342,17 +355,40 @@ A.spawnMob = function (kind, pos, name) {
   return null;
 };
 
-/* エンティティ/モブの確実な削除 */
+/* エンティティ/モブの確実な削除。ドキュメント上は despawnMob(mobId) が公式。deleteEntity は有れば使う */
 A.remove = function (id) {
   var ok = false;
-  if (A.has('deleteEntity')) { try { api.deleteEntity(id); ok = true; } catch (e) { Dbg.fail('deleteEntity'); } }
-  if (!ok && A.has('despawnMob')) { try { api.despawnMob(id); ok = true; } catch (e2) { Dbg.fail('despawnMob'); } }
+  if (A.has('despawnMob')) { try { api.despawnMob(id); ok = true; } catch (e) { Dbg.fail('despawnMob'); } }
+  if (!ok && A.has('deleteEntity')) { try { api.deleteEntity(id); ok = true; } catch (e2) { Dbg.fail('deleteEntity'); } }
   return ok;
 };
 
+/* 固体判定(getBlockSolidity があれば優先) */
+A.solidAt = function (x, y, z) {
+  if (A.has('getBlockSolidity')) {
+    try { return !!api.getBlockSolidity(x, y, z); } catch (e) { Dbg.fail('getBlockSolidity'); }
+  }
+  var b = A.block(x, y, z);
+  return b !== 'Air' && b !== 'Water' && b !== 'Lava';
+};
+
+/* ---- ショップ(Bキーで開く標準ショップ画面をメニューとして使う) ---- */
+A.shopCategory = function (cat, cfg) {
+  A.call('configureShopCategory', null, function () { api.configureShopCategory(cat, cfg); });
+};
+A.shopItem = function (id, cat, key, item) {
+  return A.call('createShopItemForPlayer', false, function () { api.createShopItemForPlayer(id, cat, key, item); return true; });
+};
+A.openShop = function (id, toggle) {
+  return A.call('openShop', false, function () { api.openShop(id, !!toggle); return true; });
+};
+A.shopInfo = function (id, text) {
+  A.call('sendOverShopInfo', null, function () { api.sendOverShopInfo(id, text); });
+};
+
 /* メッシュエンティティ生成。
- * 【要確認ポイント】実ワールドでシグネチャが異なる場合はこの1関数だけ直す。
- * 失敗/不正な戻り値は 03_mesh_mgr.js が検知して自動的にブロック代替描画へ切り替える。 */
+ * 【注意】入手できた API ドキュメントに createEntity は載っていない(メッシュエンティティの作成APIは不明)。
+ * 無い環境では自動的にブロック代替描画になる。専用APIが分かったらこの1関数だけ差し替える。 */
 A.createMesh = function (spec) {
   if (!A.has('createEntity')) return null;
   return api.createEntity(spec.pos, {
