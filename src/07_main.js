@@ -18,7 +18,7 @@ BP.Input = {
     if (BP.Menu.isOpen(slot)) { if (alt) BP.Menu.confirm(slot); else BP.Menu.move(slot, 1); return; }
     if (G.phase === "minigame") { BP.MG.input(slot, alt); return; }
     var a = BP.Dice.a;
-    if (G.phase === "play" && a && a.slot === slot && a.rolling && !a.busy) {
+    if (G.phase === "play" && a && a.slot === slot && a.rolling && !a.busy && !a.wait) {
       if (alt && slot.items.length && !a.itemUsed) BP.Items.openMenu(slot);
       else BP.Dice.hit();
     }
@@ -114,6 +114,7 @@ tick = function (ms) {
     BP.MG.tick();
     BP.Mesh.tick();
     BP.Flow.tick();
+    BP.MeshUI.tick();
     BP.UI.tick();
   });
 };
@@ -127,6 +128,7 @@ onPlayerJoin = function (playerId, fromGameReset) {
     else {
       if (BP.Lobby.order.indexOf(playerId) < 0) BP.Lobby.order.push(playerId);
       BP.Cam.place(playerId);
+      BP.BMenu.install(playerId);
       BP.UI.chat(playerId, BP.t(playerId, "join_spectate"), "#aaddff");
     }
   });
@@ -137,6 +139,7 @@ onPlayerLeave = function (playerId, serverIsShuttingDown) {
     BP.Flow.playerLeft(playerId);
     BP.Lobby.leave(playerId);
     BP.UI.forget(playerId);
+    BP.BMenu.forget(playerId);
     delete BP.Input.lastAlt[playerId];
     if (serverIsShuttingDown) BP.Mesh.removeAll();
   });
@@ -159,6 +162,25 @@ onPlayerChat = function (playerId, chatMessage, channelName) {
     return false;
   });
   return r;
+};
+
+// B key (custom button) -> lobby / settings menu
+onPlayerPressedButton = function (playerId, buttonId) {
+  BP.safeRun("onPlayerPressedButton", function () { BP.BMenu.pressed(playerId, buttonId); });
+};
+
+onPlayerToggledShopMenu = function (playerId, isOpen) {
+  BP.safeRun("onPlayerToggledShopMenu", function () { if (isOpen) BP.BMenu.sync(playerId); });
+};
+
+onPlayerBoughtShopItem = function (playerId, categoryKey, itemKey, item, userInput) {
+  BP.safeRun("onPlayerBoughtShopItem", function () { BP.BMenu.bought(playerId, categoryKey, itemKey); });
+};
+
+// water / lava used as decoration never flows (boards float in the sky)
+onWorldAttemptChangeBlock = function (x, y, z, fromBlock, toBlock, initiatorDbId, extraInfo) {
+  if (extraInfo && extraInfo.cause === "FluidFlow") return "preventChange";
+  return undefined;
 };
 
 onPlayerChangeBlock = function (playerId, x, y, z, fromBlock, toBlock) {

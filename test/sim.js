@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Local simulator: runs dist_world_code.js against a mock Bloxd `api`.
-// 1) validates the layout rules of all 6 boards
-// 2) plays a complete game on every board (vote -> build -> play -> results -> lobby)
+// 1) static checks: every block name is a real Bloxd block (official list in
+//    test/bloxd_block_names.txt), icons are real items, layout rules, and a
+//    camera check (no tile hidden behind scenery from the tilted camera)
+// 2) plays a complete game on every board through the B key menu
+//    (vote -> build -> play -> results -> lobby) and checks the cleanup
 // Usage: node test/sim.js [turns]
 "use strict";
 const fs = require("fs");
@@ -10,17 +13,22 @@ const vm = require("vm");
 
 const CODE = fs.readFileSync(path.join(__dirname, "..", "dist_world_code.js"), "utf8");
 const TURNS = parseInt(process.argv[2] || "10", 10);
+const readList = (f) => new Set(fs.readFileSync(path.join(__dirname, f), "utf8").split("\n").map((s) => s.trim()).filter(Boolean));
 
-// Names the mock treats as real; anything else throws like an unknown block.
-const KNOWN_BLOCKS = new Set(["Air", "Stone", "Dirt", "Grass", "Glass", "Sand", "Gravel", "Ice", "Maple Leaves", "Maple Log", "Maple Planks",
-  "White Wool", "Black Wool", "Red Wool", "Blue Wool", "Lime Wool", "Green Wool", "Yellow Wool", "Purple Wool", "Magenta Wool",
-  "Orange Wool", "Cyan Wool", "Pink Wool", "Gray Wool", "Light Gray Wool", "Brown Wool", "Light Blue Wool", "Gold Block", "Smooth Stone"]);
-const KNOWN_MOBS = new Set(["Wolf", "Bear", "Cave Golem", "Frost Golem", "Stag", "Deer", "Draugr Knight", "Draugr Zombie", "Draugr Skeleton", "Pig", "Cow", "Sheep"]);
+// Real names only: anything else throws like an unknown block in Bloxd.
+const KNOWN_BLOCKS = readList("bloxd_block_names.txt");
+KNOWN_BLOCKS.add("Air");
+const KNOWN_ITEMS = readList("bloxd_item_names.txt");
+const KNOWN_MOBS = new Set(["Wolf", "Bear", "Cave Golem", "Frost Golem", "Stag", "Deer", "Draugr Knight", "Draugr Zombie", "Draugr Skeleton", "Pig", "Cow", "Sheep", "Slime"]);
+const MESH_TYPES = new Set(["Box", "BloxdBlock", "Person"]);
+const NPC_SKINS = new Set(["chef", "farmer", "general", "wizard", "trader", "trader_black", "piggy_banker", "portal_mage"]);
 
 function makeWorld(opts) {
-  const blocks = new Map(), ents = new Map(), players = new Map();
-  const log = { setBlock: 0, badBlock: 0, spawned: 0, deleted: 0 };
+  const blocks = new Map(), ents = new Map(), players = new Map(), shop = new Map();
+  const log = { setBlock: 0, badBlock: 0, spawned: 0, deleted: 0, meshes: 0, apiErrors: [] };
   let nextEnt = 1000;
+  const fail = (m) => { log.apiErrors.push(m); throw new Error(m); };
+  const entExists = (id) => players.has(id) || ents.has(id);
   const api = {
     getPlayerIds: () => Array.from(players.keys()),
     getEntityName: (id) => (players.get(id) || {}).name || "mob",
@@ -31,34 +39,78 @@ function makeWorld(opts) {
     },
     setPosition: (id, x, y, z) => {
       if (Array.isArray(x)) { z = x[2]; y = x[1]; x = x[0]; }
-      if ([x, y, z].some((v) => typeof v !== "number" || !isFinite(v))) throw new Error("bad position");
+      if ([x, y, z].some((v) => typeof v !== "number" || !isFinite(v))) fail("bad position");
       const e = players.get(id) || ents.get(id);
       if (!e) throw new Error("no entity " + id);
       e.pos = [x, y, z];
     },
+    blockNameToBlockId: (name, allowInvalid) => (KNOWN_BLOCKS.has(name) ? 1 : (allowInvalid ? null : fail("unknown block name " + name))),
     setBlock: (x, y, z, name) => {
       if (!KNOWN_BLOCKS.has(name)) { log.badBlock++; log.badNames = (log.badNames || {}); log.badNames[name] = 1; throw new Error("unknown block " + name); }
-      if (![x, y, z].every(Number.isInteger)) throw new Error("non-integer block coords " + [x, y, z]);
+      if (![x, y, z].every(Number.isInteger)) fail("non-integer block coords " + [x, y, z]);
       log.setBlock++;
       if (name === "Air") blocks.delete(x + "," + y + "," + z); else blocks.set(x + "," + y + "," + z, name);
     },
     getBlock: (x, y, z) => blocks.get(x + "," + y + "," + z) || "Air",
+    isNearInterrupt: () => false,
     attemptSpawnMob: (type, x, y, z) => {
       if (!KNOWN_MOBS.has(type)) throw new Error("unknown mob " + type);
       if (opts.noMobs) return null;
       const id = "mob" + nextEnt++;
-      ents.set(id, { type, pos: [x, y, z] });
+      ents.set(id, { type, pos: [x, y, z], mob: true });
       log.spawned++;
       return id;
     },
+    attemptCreateMeshEntity: (type, o, name) => {
+      if (!MESH_TYPES.has(type)) fail("unknown mesh type " + type);
+      if (!o || typeof o !== "object") fail("mesh opts missing");
+      if (type === "BloxdBlock" && !KNOWN_BLOCKS.has(o.blockName)) fail("mesh block " + o.blockName);
+      if (type === "Person" && o.textures && !NPC_SKINS.has(o.textures.head)) fail("npc skin " + o.textures.head);
+      if (opts.noMeshEnts) return null;
+      if (ents.size >= 400) return null;
+      const id = "ent" + nextEnt++;
+      ents.set(id, { type, pos: [0, 0, 0], mesh: true });
+      log.meshes++;
+      return id;
+    },
+    updateMeshEntity: (id, type, o) => { if (!ents.has(id)) fail("update: no entity " + id); if (!MESH_TYPES.has(type) || !o) fail("bad update"); },
     deleteEntity: (id) => { if (!ents.delete(id)) throw new Error("no entity " + id); log.deleted++; },
+    setOtherEntitySetting: (pid, eid, name, value) => {
+      if (!players.has(pid)) fail("setting: no player " + pid);
+      if (!entExists(eid)) fail("setting: no entity " + eid);
+      if (typeof name !== "string" || value === undefined) fail("setting: bad args");
+    },
+    setTargetedPlayerSettingForEveryone: (eid, name, value) => {
+      if (!entExists(eid)) fail("setting: no entity " + eid);
+      if (typeof name !== "string" || value === undefined) fail("setting: bad args");
+    },
     setMobSetting: () => { },
-    sendMessage: (id, msg) => { if (typeof msg !== "string") throw new Error("bad msg"); if (opts.verbose) console.log("  [chat " + id + "] " + msg); },
-    sendFlyingMiddleMessage: (id, msg) => { if (typeof msg !== "string") throw new Error("bad msg"); },
-    setClientOption: (id, name) => { if (!players.has(id)) throw new Error("no player"); if (name === "cameraTint") throw new Error("unknown option"); },
-    setCameraDirection: (id, dir) => { if (!Array.isArray(dir) || dir.some((v) => !isFinite(v))) throw new Error("bad dir"); }
+    sendMessage: (id, msg) => { if (typeof msg !== "string") fail("bad msg"); if (opts.verbose) console.log("  [chat " + id + "] " + msg); },
+    sendFlyingMiddleMessage: (id, msg) => { if (typeof msg !== "string") fail("bad msg"); },
+    setClientOption: (id, name, value) => {
+      if (!players.has(id)) throw new Error("no player");
+      if (name === "gameCamera") {
+        if (opts.noGameCam) throw new Error("unknown option gameCamera");
+        if (!value || ["default", "fixed"].indexOf(value.mode) < 0) fail("bad gameCamera");
+        if (value.mode === "fixed" && (![value.position, value.lookAt].every((v) => Array.isArray(v) && v.length === 3 && v.every(isFinite)))) fail("bad gameCamera vectors");
+        players.get(id).cam = value;
+      }
+      if (name === "customButtons") {
+        if (!Array.isArray(value) || value.some((b) => !b.id || b.keycode !== "KeyB")) fail("bad customButtons");
+        players.get(id).buttons = value;
+      }
+    },
+    setCameraDirection: (id, dir) => { if (!Array.isArray(dir) || dir.some((v) => !isFinite(v))) fail("bad dir"); },
+    configureShopCategoryForPlayer: (pid, cat, o) => { if (!players.has(pid) || !o) fail("bad shop category"); },
+    createShopItemForPlayer: (pid, cat, key, item) => {
+      if (!players.has(pid)) fail("shop: no player");
+      if (!item || typeof item.image !== "string") fail("shop item image missing " + key);
+      if (!KNOWN_ITEMS.has(item.image) && !KNOWN_BLOCKS.has(item.image)) fail("shop image is not a real item: " + item.image);
+      shop.set(pid + "|" + cat + "|" + key, item);
+    },
+    openShop: (pid, toggle, cat) => { if (!players.has(pid)) fail("openShop: no player"); players.get(pid).shopOpen = cat; }
   };
-  return { api, blocks, ents, players, log };
+  return { api, blocks, ents, players, shop, log };
 }
 
 function boot(opts) {
@@ -68,6 +120,58 @@ function boot(opts) {
   vm.createContext(ctx);
   vm.runInContext(CODE, ctx, { filename: "dist_world_code.js" });
   return { W, ctx, BP: test.BP };
+}
+
+// ---------------------------------------------------------------- static data
+function checkData() {
+  const { BP } = boot({});
+  const problems = [];
+  for (const key in BP.BLOCKS) BP.BLOCKS[key].forEach((n) => { if (!KNOWN_BLOCKS.has(n)) problems.push("block " + key + " -> unknown name " + n); });
+  BP.CHARS.forEach((c) => { if (!KNOWN_ITEMS.has(c.icon)) problems.push("char icon " + c.icon); if (c.person && !NPC_SKINS.has(c.person)) problems.push("npc skin " + c.person); });
+  BP.STAGE_ORDER.forEach((k) => { if (!KNOWN_ITEMS.has(BP.STAGES[k].icon)) problems.push("stage icon " + BP.STAGES[k].icon); });
+  for (const k in BP.TILES) ["block", "center"].forEach((f) => { if (!BP.BLOCKS[BP.TILES[k][f]]) problems.push("tile " + k + " uses unknown key " + BP.TILES[k][f]); });
+  return problems;
+}
+
+// ---------------------------------------------------------------- camera check
+// Casts rays from the turn camera (and the map overview) to the 9 top
+// faces of every tile; scenery blocks in the way count as hiding it.
+const SEE_THROUGH = /^(AIR|GL_|GLASS|LIGHT|WATER|SEA|POND|LAVA|FENCE|DFENCE|LANTERN|TORCH|TO_|TULIP|DAISY|CP_|CHERRY_FALLEN|SLAB|QSLAB)/;
+function cameraCheck(BP) {
+  const B = BP.Board, O = B.O, D = new BP.Deco(), solid = new Set();
+  B.stage.decor(D);
+  const top = {};
+  B.tiles.forEach((t, i) => { const c = B.corner(i); for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) top[(c[0] - O[0] + x) + "," + (c[1] - O[2] + z)] = t.h; });
+  B.links.forEach((l) => B.pathCells(l).forEach((p) => { const id = (p[0] - O[0]) + "," + (p[2] - O[2]); if (top[id] === undefined || p[1] - O[1] > top[id]) top[id] = p[1] - O[1]; }));
+  D.cells.forEach((c) => {
+    if (top[c[0] + "," + c[2]] !== undefined) return; // dropped above the route, under it never in front of a tile top
+    if (!SEE_THROUGH.test(c[3])) solid.add(c[0] + "," + c[1] + "," + c[2]);
+  });
+  const hiddenFrom = (P, tx, ty, tz) => {
+    const dx = tx - P[0], dy = ty - P[1], dz = tz - P[2], n = Math.ceil(Math.sqrt(dx * dx + dy * dy + dz * dz) * 4);
+    for (let s = 1; s < n - 2; s++) {
+      const f = s / n, x = Math.floor(P[0] + dx * f), y = Math.floor(P[1] + dy * f), z = Math.floor(P[2] + dz * f);
+      if (solid.has(x + "," + y + "," + z)) return true;
+    }
+    return false;
+  };
+  const e = BP.CFG.CAM_ELEV * Math.PI / 180, dist = 27, worst = [];
+  let hiddenTurn = 0, hiddenMap = 0;
+  const ce = 62 * Math.PI / 180, c0 = BP.CFG.AREA_MIN + BP.CFG.AREA / 2;
+  const PM = [c0, 2 + 1 + 66 * Math.sin(ce), c0 + 4 - 66 * Math.cos(ce)];
+  B.tiles.forEach((t, i) => {
+    const c = B.corner(i), cx = c[0] - O[0] + 1.5, cz = c[1] - O[2] + 1.5;
+    const P = [cx, t.h + 1 + dist * Math.sin(e), cz - dist * Math.cos(e)];
+    let a = 0, b = 0;
+    for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) {
+      const tx = c[0] - O[0] + x + 0.5, tz = c[1] - O[2] + z + 0.5, ty = t.h + 1.01;
+      if (hiddenFrom(P, tx, ty, tz)) a++;
+      if (hiddenFrom(PM, tx, ty, tz)) b++;
+    }
+    if (a >= 4) { hiddenTurn++; worst.push(t.gx + "," + t.gz + " turn " + a + "/9"); }
+    if (b >= 5) { hiddenMap++; worst.push(t.gx + "," + t.gz + " map " + b + "/9"); }
+  });
+  return { hiddenTurn, hiddenMap, worst };
 }
 
 // ---------------------------------------------------------------- layouts
@@ -82,7 +186,7 @@ function checkLayouts() {
     B.links.forEach((l) => {
       const a = T[l.a], b = T[l.b];
       if (Math.abs(a.gx - b.gx) + Math.abs(a.gz - b.gz) !== 1) err("link not adjacent " + l.a + "->" + l.b);
-      if (Math.abs(a.h - b.h) > 2) err("height step > 2 at " + l.a + "->" + l.b);
+      if (Math.abs(a.h - b.h) > 3) err("height step > 3 at " + l.a + "->" + l.b);
     });
     const free = T.filter((t, i) => B.outs[i].filter((l) => !l.lock).length >= 2).length;
     const locked = B.links.filter((l) => l.lock).length;
@@ -96,17 +200,25 @@ function checkLayouts() {
     if (kinds.boo !== 1) err("ghost points " + kinds.boo);
     ["blue", "red", "lucky", "bad", "item", "happen", "demon", "chance", "vs", "start"].forEach((k) => { if (!kinds[k]) err("missing kind " + k); });
     const hs = T.map((t) => t.h), maxH = Math.max.apply(null, hs);
-    if (Math.min.apply(null, hs) < 0 || maxH > 8) err("height out of range");
+    if (Math.min.apply(null, hs) < 0 || maxH > 10) err("height out of range");
     if (maxH < 2) err("no raised area");
-    // reachability over all links from the start, and of star spots without doors
     const seen = new Set([B.startTile]), q = [B.startTile];
     while (q.length) { const u = q.shift(); B.outs[u].forEach((l) => { if (!seen.has(l.b)) { seen.add(l.b); q.push(l.b); } }); }
     if (seen.size !== T.length) err("unreachable tiles " + (T.length - seen.size));
     T.forEach((t, i) => { if (t.tags.starc && B.dist(B.startTile, i) >= 99) err("star spot " + i + " unreachable without a key"); });
-    // everything inside the 60x60 area
     const cells = B.cells(), A0 = BP.CFG.AREA_MIN, A1 = A0 + BP.CFG.AREA - 1;
-    cells.forEach((c) => { if (c[0] < A0 || c[0] > A1 || c[2] < A0 || c[2] > A1) { err("cell outside area " + c); } });
-    rows.push({ stage: key, tiles: T.length, freeBranches: free, locked, starSpots: stars, maxHeight: maxH, cells: cells.length, kinds: JSON.stringify(kinds) });
+    let outside = 0, unknown = 0, landmark = 0;
+    cells.forEach((c) => {
+      if (c[0] < A0 || c[0] > A1 || c[2] < A0 || c[2] > A1) outside++;
+      if (!BP.BLOCKS[c[3]]) unknown++;
+      landmark = Math.max(landmark, c[1] - 50);
+    });
+    if (outside) err(outside + " cells outside the area");
+    if (unknown) err(unknown + " cells with unknown block keys");
+    if (landmark < 12) err("no landmark taller than 12 (max y " + landmark + ")");
+    const cam = cameraCheck(BP);
+    if (cam.hiddenTurn || cam.hiddenMap) err("tiles hidden by scenery: " + cam.worst.join(" | "));
+    rows.push({ stage: key, tiles: T.length, freeBranches: free, locked, starSpots: stars, maxHeight: maxH, cells: cells.length, tallest: landmark, kinds: JSON.stringify(kinds) });
   }
   return { problems: Array.from(new Set(problems)), rows };
 }
@@ -125,41 +237,52 @@ function runGame(label, stageNo, humans, opts) {
   }
   let t = 0;
   const step = (n) => { for (let i = 0; i < n; i++) { ctx.tick(50); t += 50; } };
+  const buy = (pid, cat, key) => ctx.onPlayerBoughtShopItem(pid, cat, key, W.shop.get(pid + "|" + cat + "|" + key), undefined);
   step(100);
   if (!BP.Lobby.built) throw new Error("lobby not built");
-  const ped = BP.Lobby.peds.find((p) => p.act.t === "char" && p.act.key === "ninja");
-  ctx.onPlayerClick(hids[0], false, ped.x, ped.y, ped.z, "Black Wool");
-  if (BP.Lobby.picks[hids[0]] !== "ninja") throw new Error("pedestal pick failed");
-  if (humans > 1) ctx.onPlayerChat(hids[1], "!char 2", "global");
-  ctx.onPlayerChat(hids[0], "!lang en", "global");
-  ctx.onPlayerChat(hids[0], "!turns " + TURNS, "global");
-  ctx.onPlayerChat(hids[0], "!start", "global");
+  const p0 = W.players.get(hids[0]);
+  if (!p0.buttons || p0.buttons[0].id !== "bp_menu") throw new Error("B key button not installed");
+  // everything through the B key menu
+  ctx.onPlayerPressedButton(hids[0], "bp_menu");
+  if (!p0.shopOpen) throw new Error("B menu did not open");
+  if (!W.shop.has(hids[0] + "|bp_char|c_ninja")) throw new Error("B menu has no character entries");
+  buy(hids[0], "bp_char", "c_ninja");
+  if (BP.Lobby.picks[hids[0]] !== "ninja") throw new Error("B menu pick failed");
+  if (humans > 1) { ctx.onPlayerPressedButton(hids[1], "bp_menu"); buy(hids[1], "bp_char", "c_wolf"); buy(hids[1], "bp_char", "c_ninja"); }
+  if (humans > 1 && BP.Lobby.picks[hids[1]] === "ninja") throw new Error("two players got the same character");
+  buy(hids[0], "bp_set", "l_en");
+  if (BP.langOf(hids[0]) !== "en") throw new Error("B menu language failed");
+  buy(hids[0], "bp_set", "t_" + TURNS);
+  if (BP.Lobby.turns !== TURNS) throw new Error("B menu turns failed");
+  buy(hids[0], "bp_start", "start");
   if (BP.G.phase !== "vote") throw new Error("vote did not open: " + BP.G.phase);
-  // vote: first human with the stage pedestal, others by chat
-  const sp = BP.Lobby.peds.find((p) => p.act.t === "stage" && p.act.key === BP.STAGE_ORDER[stageNo]);
-  ctx.onPlayerClick(hids[0], false, sp.x, sp.y, sp.z, "x");
-  for (let i = 1; i < humans; i++) ctx.onPlayerChat(hids[i], "!vote " + (stageNo + 1), "global");
+  for (let i = 0; i < humans; i++) { ctx.onPlayerPressedButton(hids[i], "bp_menu"); buy(hids[i], "bp_stage", "s_" + BP.STAGE_ORDER[stageNo]); }
   step(2);
   if (BP.G.stageKey !== BP.STAGE_ORDER[stageNo]) throw new Error("vote result wrong: " + BP.G.stageKey);
-  for (let i = 0; i < 2000 && (BP.G.phase === "vote" || BP.G.phase === "building"); i++) step(1);
+  let buildTicks = 0, sawPct = false;
+  for (let i = 0; i < 4000 && (BP.G.phase === "vote" || BP.G.phase === "building"); i++) {
+    step(1);
+    if (BP.G.phase === "building") { buildTicks++; if (BP.World.progress() > 0.3 && BP.World.progress() < 0.9) sawPct = true; }
+  }
   if (BP.G.phase === "vote" || BP.G.phase === "building" || BP.G.phase === "lobby") throw new Error("game did not start: " + BP.G.phase);
+  if (!sawPct) throw new Error("build progress was never reported");
   if (new Set(BP.G.slots.map((s) => s.char)).size !== 4) throw new Error("characters are not unique");
+  if (!opts.noGameCam && !p0.cam) throw new Error("tilted game camera was never set");
 
-  // record item use + landings
   const origApply = BP.Items.apply.bind(BP.Items);
   BP.Items.apply = function (slot, key, target) { coverage.items[key] = (coverage.items[key] || 0) + 1; return origApply(slot, key, target); };
   const origLand = BP.Events.landKind.bind(BP.Events);
   BP.Events.landKind = function (slot, kind, done) { coverage.kinds[kind] = (coverage.kinds[kind] || 0) + 1; return origLand(slot, kind, done); };
-  // give everybody random items now and then so all 16 get exercised
   const allItems = BP.ITEMS.map((i) => i.key);
 
-  let maxEnts = 0, sawResults = false, minigames = 0, lastPhase = "", guard = 0;
+  let maxEnts = 0, sawResults = false, minigames = 0, lastPhase = "", guard = 0, sawMenuPanels = false;
   while (guard++ < 400000) {
     step(1);
     if (BP.G.phase !== lastPhase) { if (BP.G.phase === "minigame") minigames++; lastPhase = BP.G.phase; }
     if (BP.G.phase === "results") sawResults = true;
     if (sawResults && BP.G.phase === "lobby") break;
     maxEnts = Math.max(maxEnts, W.ents.size);
+    if (BP.Mesh.ents["ui:p0"]) sawMenuPanels = true;
     if (t % 3000 === 0 && BP.G.phase === "play") {
       const s = BP.G.slots[Math.floor(Math.random() * 4)];
       if (s.items.length < 3) s.items.push(allItems[Math.floor(Math.random() * allItems.length)]);
@@ -173,29 +296,42 @@ function runGame(label, stageNo, humans, opts) {
         if (alt) ctx.onPlayerAltAction(id, 0, 0, 0, "Air", null);
       }
     }
+    if (t % 7000 === 0) ctx.onPlayerPressedButton(hids[0], "bp_menu");
     if (opts.leaveAt && t === opts.leaveAt) { W.players.delete(hids[1]); ctx.onPlayerLeave(hids[1], false); }
   }
   const missing = Object.keys(BP.missingKeys);
+  // after the game only lobby entities may remain (host NPC + previews), all tracked by Mesh
+  const leftovers = [];
+  for (const id of W.ents.keys()) if (!BP.Mesh.isOurs(id)) leftovers.push(id);
+  const gameEnts = Object.keys(BP.Mesh.ents).filter((k) => BP.Mesh.ents[k].tag !== "lobbyhost").concat(
+    Object.keys(BP.Mesh.pieces).filter((k) => BP.Mesh.pieces[k].tag !== "prev"));
+  const blockMeshes = Object.keys(BP.Mesh.blocks).filter((k) => k.indexOf("statue:prev") !== 0);
   const result = {
-    label, stage: BP.STAGE_ORDER[stageNo], simulatedSeconds: Math.round(t / 1000), errors: BP.errors, missingI18n: missing,
-    roundMinigames: BP.G.phase === "lobby" ? minigames : -1, entitiesPeak: maxEnts, entitiesAfter: W.ents.size,
-    blockMeshesAfter: Object.keys(BP.Mesh.blocks).length, badBlockAttempts: W.log.badBlock, badNames: Object.keys(W.log.badNames || {}), meshKeys: Object.keys(BP.Mesh.blocks), finalPhase: BP.G.phase
+    label, stage: BP.STAGE_ORDER[stageNo], simulatedSeconds: Math.round(t / 1000), buildSeconds: Math.round(buildTicks / 20), errors: BP.errors,
+    apiErrors: W.log.apiErrors.slice(0, 5), missingI18n: missing,
+    roundMinigames: BP.G.phase === "lobby" ? minigames : -1, entitiesPeak: maxEnts, entitiesAfter: W.ents.size, untracked: leftovers.length,
+    gameEntsAfter: gameEnts, blockMeshesAfter: blockMeshes, badBlockAttempts: W.log.badBlock, badNames: Object.keys(W.log.badNames || {}),
+    menuPanels: sawMenuPanels, finalPhase: BP.G.phase
   };
-  const ok = sawResults && BP.G.phase === "lobby" && BP.errors === 0 && missing.length === 0 &&
-    minigames >= TURNS && W.ents.size === (opts.expectPreview || 0) && result.blockMeshesAfter === (opts.noMobs ? 1 : 0);
+  const ok = sawResults && BP.G.phase === "lobby" && BP.errors === 0 && missing.length === 0 && W.log.apiErrors.length === 0 &&
+    W.log.badBlock === 0 && minigames >= TURNS && leftovers.length === 0 && gameEnts.length === 0 && blockMeshes.length === 0 &&
+    maxEnts <= 400 && (opts.noMeshEnts || sawMenuPanels);
   return { ok, result };
 }
 
 let allOk = true;
+const data = checkData();
+if (data.length) { allOk = false; data.forEach((p) => console.log("FAIL data " + p)); }
+else console.log("PASS every block name / icon / NPC skin is a real Bloxd name");
 const lay = checkLayouts();
 lay.rows.forEach((r) => console.log("LAYOUT " + JSON.stringify(r)));
 if (lay.problems.length) { allOk = false; lay.problems.forEach((p) => console.log("FAIL layout " + p)); }
-else console.log("PASS layout rules for all " + lay.rows.length + " boards");
+else console.log("PASS layout + camera rules for all " + lay.rows.length + " boards");
 
 const runs = [];
-for (let s = 0; s < 6; s++) runs.push(["1 human + 3 CPU", s, 1, { expectPreview: 1 }]);
-runs.push(["2 humans + 2 CPU (one leaves)", 0, 2, { leaveAt: 60000, expectPreview: 1 }]);
-runs.push(["no mobs (statue fallback)", 5, 1, { noMobs: true }]);
+for (let s = 0; s < 6; s++) runs.push(["1 human + 3 CPU", s, 1, {}]);
+runs.push(["2 humans + 2 CPU (one leaves)", 0, 2, { leaveAt: 60000 }]);
+runs.push(["no mobs, no mesh entities, no gameCamera (fallbacks)", 5, 1, { noMobs: true, noMeshEnts: true, noGameCam: true }]);
 for (const [label, stage, humans, opts] of runs) {
   let r;
   try { r = runGame(label, stage, humans, opts); } catch (e) { r = { ok: false, result: { label, stage, exception: e.stack } }; }

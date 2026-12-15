@@ -3,7 +3,7 @@
 // Layout builder + the 6 vote-able boards and their gimmicks.
 // Every board: ~60x60 blocks, 40-50 tiles (3x3 + 2 block paths),
 // 3 free branches + 1 locked (key door) shortcut, 5-6 star spots,
-// 2 shops, 1 Boo point, heights between 0 and +8.
+// 2 shops, 1 ghost point, heights between 0 and +10.
 // Grid: tile (gx, gz) occupies local x = gx*5 .. gx*5+2.
 // ==================================================
 
@@ -73,13 +73,6 @@ BP.Deco.prototype = {
     var a = BP.CFG.AREA_MIN, b = BP.CFG.AREA_MIN + BP.CFG.AREA - 1;
     for (var i = a; i <= b; i++) { this.cell(i, y, a, k); this.cell(i, y, b, k); this.cell(a, y, i, k); this.cell(b, y, i, k); }
   },
-  tree: function (x, y, z) {
-    this.box(x, y, z, x, y + 3, z, "LOG");
-    for (var dx = -1; dx <= 1; dx++) for (var dz = -1; dz <= 1; dz++) {
-      if (dx || dz) this.cell(x + dx, y + 3, z + dz, "LEAVES");
-      this.cell(x + dx, y + 4, z + dz, "LEAVES");
-    }
-  },
   // grid cell -> local block rect of its 3x3 tile
   gx: function (g) { return g * BP.CFG.TILE_SPACING; }
 };
@@ -122,25 +115,7 @@ BP.STAGES.garden = {
     L.tagAt(4, 2, "shop"); L.tagAt(4, 7, "shop"); L.tagAt(8, 9, "boo"); L.tagAt(7, 5, "nightboo");
     [[7, 2], [9, 4], [4, 9], [2, 7], [4, 6], [6, 4]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
-  decor: function (D) {
-    D.floor(-1, "GRASS");
-    D.border(0, "LEAVES");
-    // moat between the two loops
-    for (var x = 14; x <= 44; x++) for (var z = 14; z <= 44; z++) {
-      if (x >= 19 && x <= 38 && z >= 19 && z <= 38) continue;
-      D.cell(x, -1, z, "POND");
-    }
-    // raised fountain plaza
-    D.box(19, 2, 19, 38, 2, 38, "SMOOTH");
-    for (var i = 19; i <= 38; i++) { D.box(i, 0, 19, i, 1, 19, "STONE"); D.box(i, 0, 38, i, 1, 38, "STONE"); D.box(19, 0, i, 19, 1, i, "STONE"); D.box(38, 0, i, 38, 1, i, "STONE"); }
-    D.box(26, 2, 26, 31, 2, 31, "POND");
-    for (var k = 26; k <= 31; k++) { D.cell(k, 3, 26, "STONE"); D.cell(k, 3, 31, "STONE"); D.cell(26, 3, k, "STONE"); D.cell(31, 3, k, "STONE"); }
-    D.box(28, 3, 28, 29, 5, 29, "STONE");
-    D.box(28, 6, 28, 29, 6, 29, "LBLUE");
-    D.tree(2, 0, 2); D.tree(53, 0, 2); D.tree(2, 0, 53); D.tree(53, 0, 53);
-    D.tree(15, 0, 50); D.tree(50, 0, 30);
-    [[6, 30, "PINK"], [7, 31, "YELLOW"], [52, 15, "RED"], [51, 16, "PINK"], [30, 52, "YELLOW"], [31, 53, "WHITE"]].forEach(function (f) { D.cell(f[0], 0, f[1], f[2]); });
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     night: function () { return !!BP.GS().night; },
     setup: function () { BP.GS().night = false; this.visual(); },
@@ -158,10 +133,10 @@ BP.STAGES.garden = {
     },
     visual: function () {
       var O = BP.Board.O, night = this.night(), cells = [];
-      // moon / sun above the fountain + lanterns on the plaza at night
-      var cx = O[0] + 28, cz = O[2] + 28, y = O[1] + 9;
-      for (var dx = 0; dx <= 1; dx++) for (var dz = 0; dz <= 1; dz++) cells.push([cx + dx, y, cz + dz, night ? "WHITE" : "GOLD"]);
-      if (night) [[24, 24], [33, 24], [24, 33], [33, 33]].forEach(function (p) { cells.push([O[0] + p[0], O[1] + 3, O[2] + p[1], "YELLOW"]); });
+      // sun / moon above the gazebo behind the board + floating lanterns on the moat at night
+      var cx = O[0] + 28, cz = O[2] + 52, y = O[1] + 18;
+      for (var dx = -1; dx <= 1; dx++) for (var dy = 0; dy <= 2; dy++) if (dx * dx + (dy - 1) * (dy - 1) < 2) cells.push([cx + dx, y + dy, cz, night ? "NE_WHITE" : "NE_YELLOW"]);
+      if (night) [[16, 16], [41, 16], [16, 41], [41, 41], [22, 16], [35, 41]].forEach(function (p) { cells.push([O[0] + p[0], O[1], O[2] + p[1], "LANTERN"]); });
       BP.Mesh.draw("sky", cells);
       var ps = BP.online();
       for (var i = 0; i < ps.length; i++) BP.UI.opt(ps[i], "cameraTint", night ? [0.05, 0.05, 0.25, 0.35] : [0, 0, 0, 0]);
@@ -190,7 +165,7 @@ BP.STAGES.garden = {
 // ==================================================
 BP.STAGES.pirates = {
   key: "pirates", color: "BLUE",
-  theme: { ground: "SEA", support: "SAND", supportMode: "full", path: "PLANKS", door: "BROWN" },
+  theme: { ground: "SEA", support: "PINE_PLANKS", supportMode: "full", path: "PLANKS", door: "BROWN" },
   podium: [50, 26],
   layout: function (L) {
     var a = L.add(2, 3, 2);
@@ -216,18 +191,7 @@ BP.STAGES.pirates = {
     L.tagAt(3, 1, "shop"); L.tagAt(8, 5, "shop"); L.tagAt(4, 9, "boo");
     [[2, 1], [9, 2], [8, 6], [5, 9], [2, 6], [7, 3]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
-  decor: function (D) {
-    D.floor(-1, "SEA");
-    var isl = [[4, 4, 18, 18], [34, 4, 48, 18], [19, 34, 33, 48]];
-    isl.forEach(function (r) { D.box(r[0], 0, r[1], r[2], 1, r[3], "SAND"); });
-    D.box(39, 2, 4, 48, 2, 13, "SAND");
-    [[11, 2, 11], [41, 3, 11], [26, 2, 41]].forEach(function (p) {
-      D.box(p[0], p[1], p[2], p[0], p[1] + 3, p[2], "LOG");
-      for (var k = -2; k <= 2; k++) { D.cell(p[0] + k, p[1] + 4, p[2], "LEAVES"); D.cell(p[0], p[1] + 4, p[2] + k, "LEAVES"); }
-    });
-    // shipwreck in the open sea
-    D.box(44, 0, 40, 50, 0, 43, "PLANKS"); D.box(47, 1, 41, 47, 5, 41, "LOG"); D.box(46, 4, 41, 48, 5, 41, "WHITE");
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     low: function () { return !!BP.GS().low; },
     setup: function () { BP.GS().low = false; this.paint(); },
@@ -324,25 +288,7 @@ BP.STAGES.metro = {
     L.tagAt(7, 1, "starc"); L.tagAt(9, 7, "starc"); L.tagAt(3, 8, "starc"); L.tagAt(1, 2, "starc");
     L.tag(hw[4], "starc"); L.tag(alley[1], "starc");
   },
-  decor: function (D) {
-    D.floor(-1, "SMOOTH");
-    D.border(0, "LGRAY");
-    var blds = [[3, 2, 10], [7, 2, 12], [2, 6, 8], [7, 7, 6], [8, 5, 9], [3, 6, 7]];
-    blds.forEach(function (b) {
-      var x0 = D.gx(b[0]), z0 = D.gx(b[1]);
-      for (var y = 0; y < b[2]; y++) for (var dx = 0; dx < 3; dx++) for (var dz = 0; dz < 3; dz++) {
-        var edge = dx !== 1 || dz !== 1;
-        D.cell(x0 + dx, y, z0 + dz, (y % 3 === 1 && edge && !(dx !== 1 && dz !== 1)) ? "GLASS" : "GRAY");
-      }
-      D.box(x0, b[2], z0, x0 + 2, b[2], z0 + 2, "SMOOTH");
-    });
-    // station roofs
-    [[3, 1], [9, 3], [7, 8], [1, 6]].forEach(function (p) {
-      var x0 = D.gx(p[0]), z0 = D.gx(p[1]);
-      D.box(x0 - 1, 4, z0 - 1, x0 + 3, 4, z0 + 3, "YELLOW");
-      D.box(x0 - 1, 0, z0 - 1, x0 - 1, 3, z0 - 1, "LGRAY"); D.box(x0 + 3, 0, z0 + 3, x0 + 3, 3, z0 + 3, "LGRAY");
-    });
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     setup: function () { BP.GS().chaos = {}; },
     stations: function () {
@@ -419,24 +365,7 @@ BP.STAGES.casino = {
     L.tagAt(4, 2, "shop"); L.tagAt(7, 6, "shop"); L.tagAt(3, 9, "boo");
     [[2, 8], [9, 7], [5, 2], [5, 4], [6, 7], [9, 9]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
-  decor: function (D) {
-    D.floor(-1, "BLACK");
-    var neon = ["PINK", "CYAN", "YELLOW", "MAGENTA"], n = 0;
-    for (var i = 2; i <= 53; i += 4) {
-      [[i, 3], [i, 52], [3, i], [52, i]].forEach(function (p) { D.box(p[0], 0, p[1], p[0], 2, p[1], neon[n++ % 4]); });
-    }
-    D.box(19, 3, 19, 38, 3, 38, "BLACK");
-    for (var k = 19; k <= 38; k++) { D.box(k, 0, 19, k, 2, 19, "PURPLE"); D.box(k, 0, 38, k, 2, 38, "PURPLE"); D.box(19, 0, k, 19, 2, k, "PURPLE"); D.box(38, 0, k, 38, 2, k, "PURPLE"); }
-    // giant roulette wheel
-    var cols = ["RED", "BLACK", "RED", "BLACK", "RED", "BLACK", "RED", "GREEN"];
-    for (var x = 23; x <= 34; x++) for (var z = 23; z <= 34; z++) {
-      var dx = x - 28.5, dz = z - 28.5, r = Math.sqrt(dx * dx + dz * dz);
-      if (r > 5.6) continue;
-      var sec = Math.floor(((Math.atan2(dz, dx) + Math.PI) / (2 * Math.PI)) * 8) % 8;
-      D.cell(x, 4, z, r < 1.5 ? "GOLD" : cols[sec]);
-    }
-    D.box(28, 5, 28, 29, 6, 29, "GOLD");
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     setup: function () { BP.GS().pot = 20; this.lights(-1); },
     pot: function () { return BP.GS().pot; },
@@ -444,7 +373,7 @@ BP.STAGES.casino = {
       var O = BP.Board.O, cells = [];
       for (var i = 0; i < 16; i++) {
         var ang = i / 16 * Math.PI * 2;
-        cells.push([O[0] + 28 + Math.round(Math.cos(ang) * 7), O[1] + 4, O[2] + 28 + Math.round(Math.sin(ang) * 7), i === hot ? "GOLD" : (i % 2 ? "PINK" : "CYAN")]);
+        cells.push([O[0] + Math.floor(28.5 + Math.cos(ang) * 4.6), O[1] + 5, O[2] + Math.floor(28.5 + Math.sin(ang) * 4.6), i === hot ? "GOLD" : (i % 2 ? "NE_PINK" : "NE_CYAN")]);
       }
       BP.Mesh.draw("roulette", cells);
     },
@@ -525,24 +454,7 @@ BP.STAGES.space = {
     L.tagAt(3, 1, "shop"); L.tagAt(9, 8, "shop"); L.tagAt(8, 5, "boo");
     [[1, 1], [9, 1], [9, 9], [1, 9], [5, 2], [5, 8]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
-  decor: function (D) {
-    D.floor(-9, "BLACK");
-    for (var i = 0; i < 90; i++) {
-      var x = BP.CFG.AREA_MIN + ((i * 37) % 60), z = BP.CFG.AREA_MIN + ((i * 53 + 11) % 60);
-      D.cell(x, -8, z, i % 5 ? "WHITE" : "YELLOW");
-    }
-    [[1, 1, 2], [7, 1, 4], [7, 7, 6], [1, 7, 3]].forEach(function (d) {
-      var x0 = D.gx(d[0]) - 1, z0 = D.gx(d[1]) - 1;
-      D.box(x0, d[2] - 1, z0, x0 + 14, d[2] - 1, z0 + 14, "LGRAY");
-      for (var k = 0; k <= 14; k += 14) { D.box(x0 + k, d[2] - 1, z0, x0 + k, d[2] - 1, z0 + 14, "CYAN"); D.box(x0, d[2] - 1, z0 + k, x0 + 14, d[2] - 1, z0 + k, "CYAN"); }
-    });
-    // black hole
-    for (var x2 = 21; x2 <= 32; x2++) for (var z2 = 21; z2 <= 32; z2++) for (var y = 0; y <= 6; y++) {
-      var dx = x2 - 26.5, dy = y - 3, dz = z2 - 26.5, r = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (r <= 2.6) D.cell(x2, y, z2, "BLACK");
-      else if (y === 3 && Math.sqrt(dx * dx + dz * dz) >= 4 && Math.sqrt(dx * dx + dz * dz) <= 5.4) D.cell(x2, y, z2, "PURPLE");
-    }
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     setup: function () { BP.GS().bh = 5; },
     hopArc: function (tile) { return BP.Board.tiles[tile].tags.deck ? 3.2 : 1.6; },
@@ -611,30 +523,19 @@ BP.STAGES.volcano = {
     var bottom = L.walk(BP.last(right), "W1 W1+1 W1+1 W1 W1-1 W1-1 W2");
     var left = L.walk(BP.last(bottom), "N1+1 N1+1 N1+1 N1+1 N1 N1+1 N1");
     L.link(BP.last(left), s);
-    var c0 = L.add(4, 5, 8);
+    var c0 = L.add(4, 5, 10);
     var cr = L.walk(c0, "N1 E2 S2 W2");
     L.link(BP.last(cr), c0);
-    var w = L.walk(L.at(1, 5), "E1+1 E1+1"); L.link(BP.last(w), c0);
-    var e = L.walk(L.at(6, 5), "E1-2 E1-2"); L.link(BP.last(e), L.at(9, 5));
-    var so = L.walk(L.at(5, 6), "S1-2 S1-2"); L.link(BP.last(so), L.at(5, 9));
+    var w = L.walk(L.at(1, 5), "E1+2 E1+2"); L.link(BP.last(w), c0);
+    var e = L.walk(L.at(6, 5), "E1-2 E1-3"); L.link(BP.last(e), L.at(9, 5));
+    var so = L.walk(L.at(5, 6), "S1-3 S1-3"); L.link(BP.last(so), L.at(5, 9));
     var lk = L.walk(L.at(5, 1), "S1+1 S1+1", { lock: true }); L.link(BP.last(lk), L.at(5, 4));
     L.tagAt(1, 7, "start");
     [[9, 7], [9, 8], [9, 9], [8, 9], [7, 9], [4, 9], [3, 9], [2, 9], [1, 9], [1, 8]].forEach(function (p) { L.tagAt(p[0], p[1], "lava"); });
     L.tagAt(7, 1, "shop"); L.tagAt(1, 3, "shop"); L.tagAt(9, 6, "boo");
     [[3, 1], [9, 3], [6, 9], [1, 6], [6, 4], [8, 5]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
-  decor: function (D) {
-    D.floor(-1, "LAVA");
-    for (var k = 0; k <= 6; k++) {
-      var hs = 15 - 2 * k, hi = hs - 2;
-      for (var x = Math.floor(26.5 - hs); x <= Math.ceil(26.5 + hs) - 1; x++) for (var z = Math.floor(26.5 - hs); z <= Math.ceil(26.5 + hs) - 1; z++) {
-        var inner = k < 6 && x >= 26.5 - hi && x < 26.5 + hi && z >= 26.5 - hi && z < 26.5 + hi;
-        if (!inner) D.cell(x, k, z, k % 2 ? "GRAY" : "BLACK");
-      }
-    }
-    D.box(25, 7, 25, 27, 7, 27, "LAVA");
-    D.box(1, 0, 1, 3, 1, 3, "BLACK"); D.box(51, 0, 51, 54, 1, 54, "BLACK");
-  },
+  // decor: see 13_stage_art.js
   gimmick: {
     setup: function () { BP.GS().erupt = 5; },
     roundEnd: function (turn, done) {
@@ -645,8 +546,8 @@ BP.STAGES.volcano = {
     },
     erupt: function (dmg, done) {
       var O = BP.Board.O, cells = [];
-      for (var y = 8; y <= 15; y++) cells.push([O[0] + 26, O[1] + y, O[2] + 26, "LAVA"]);
-      [[-2, 0], [2, 0], [0, -2], [0, 2]].forEach(function (d) { cells.push([O[0] + 26 + d[0], O[1] + 13, O[2] + 26 + d[1], "LAVA"]); });
+      for (var y = 10; y <= 19; y++) cells.push([O[0] + 26, O[1] + y, O[2] + 26, y > 16 ? "MAGMA" : "LAVA"]);
+      [[-2, 0], [2, 0], [0, -2], [0, 2], [-1, -1], [1, 1], [1, -1], [-1, 1]].forEach(function (d) { cells.push([O[0] + 26 + d[0], O[1] + 17, O[2] + 26 + d[1], "LAVA"]); });
       BP.Mesh.draw("eruption", cells);
       BP.UI.bigAll("vo_erupt", []);
       BP.Cam.focus(O[0] + 26.5, O[2] + 30, 38);

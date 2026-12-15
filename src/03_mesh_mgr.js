@@ -110,9 +110,14 @@ BP.World = {
     return -1;
   },
   // cells: [[x, y, z, key], ...] built over several ticks
+  total: 0, done: 0,  // progress of the queued builds (for the loading bar)
   enqueue: function (cells, onDone) {
+    if (!this.jobs.length) { this.total = 0; this.done = 0; }
+    this.total += cells.length;
     this.jobs.push({ cells: cells, i: 0, defer: [], passes: 0, onDone: onDone });
   },
+  // 0..1 progress of everything queued since the queue was last empty
+  progress: function () { return this.jobs.length && this.total > 0 ? Math.min(1, this.done / this.total) : 1; },
   busy: function () { return this.jobs.length > 0; },
   // Replace the static cells of a "layer" (lobby, board) with a new set.
   // Only differences are written; removed cells become air.
@@ -141,13 +146,16 @@ BP.World = {
     this.set(x, y, z, key);
   },
   tick: function () {
-    var budget = BP.CFG.BUILD_BUDGET;
+    var budget = BP.CFG.BUILD_BUDGET, near = BP.has("isNearInterrupt");
     while (budget > 0 && this.jobs.length) {
       var j = this.jobs[0];
       if (j.i < j.cells.length) {
+        // stop early when the engine says this tick is close to its runtime limit
+        if (near && (budget & 31) === 0) { try { if (api.isNearInterrupt()) break; } catch (e) { near = false; } }
         var c = j.cells[j.i++];
         budget--;
         if (this.set(c[0], c[1], c[2], c[3]) === 0) j.defer.push(c);
+        else this.done++;
         continue;
       }
       if (j.defer.length && j.passes < BP.CFG.BUILD_RETRY_PASSES) {
@@ -161,25 +169,78 @@ BP.World = {
 };
 
 // --- mesh / entity manager ---------------------------------------------
+// Entities: mobs (character bodies) and mesh entities (Person bodies, dice,
+// stars, 3D menu panels, lobby host). Both count against MESH_LIMIT (400)
+// and are always removed with deleteEntity (fallbacks: deleteMeshEntity,
+// despawnMob, killLifeform).
 BP.Mesh = {
-  pieces: {},     // key -> { mob, char, pos, owner, tag, deadT }
+  pieces: {},     // key -> { mob, ent, char, pos, owner, tag, deadT }
+  ents: {},       // key -> { id, type, opts, pos, owner, tag }
   count: 0,       // live entities created by us
   blocks: {},     // key -> { "x,y,z": [x,y,z,blockKey] }
   pinT: 0,
 
   isOurs: function (eid) {
-    for (var k in this.pieces) if (this.pieces[k].mob === eid) return true;
+    for (var k in this.pieces) if (this.pieces[k].mob === eid || this.pieces[k].ent === eid) return true;
+    for (var e in this.ents) if (this.ents[e].id === eid) return true;
     return false;
   },
+  canEnt: function () { return BP.has("attemptCreateMeshEntity") && this.count < BP.CFG.MESH_LIMIT; },
 
-  spawnMob: function (cands, pos) {
+  // ---- raw mesh entity (Box / BloxdBlock / Person) ----
+  spawnEnt: function (type, opts, name) {
+    if (!this.canEnt()) return null;
+    try {
+      var id = api.attemptCreateMeshEntity(type, opts, name || "");
+      if (id === null || id === undefined || id === false) return null;
+      this.count++;
+      return id;
+    } catch (e) { BP.log("mesh " + type + " failed: " + e); return null; }
+  },
+  // keyed mesh entity; returns the entity id or null (caller falls back)
+  ent: function (key, type, opts, pos, owner, tag, name) {
+    var cur = this.ents[key];
+    if (cur && cur.type === type) {
+      if (JSON.stringify(cur.opts) !== JSON.stringify(opts)) { cur.opts = opts; BP.call("updateMeshEntity", cur.id, type, opts); }
+      if (pos) this.moveEnt(key, pos);
+      return cur.id;
+    }
+    this.removeEnt(key);
+    var id = this.spawnEnt(type, opts, name);
+    if (id === null) return null;
+    this.ents[key] = { id: id, type: type, opts: opts, pos: null, owner: owner === undefined ? null : owner, tag: tag || "" };
+    if (pos) this.moveEnt(key, pos);
+    return id;
+  },
+  entId: function (key) { var e = this.ents[key]; return e ? e.id : null; },
+  moveEnt: function (key, pos) {
+    var e = this.ents[key];
+    if (!e || !pos) return;
+    if (e.pos && e.pos[0] === pos[0] && e.pos[1] === pos[1] && e.pos[2] === pos[2]) return;
+    e.pos = pos.slice();
+    BP.call("setPosition", e.id, pos[0], pos[1], pos[2]);
+  },
+  // entity setting for everybody, or for one viewer (per-language name tags)
+  entSetting: function (id, name, value, pid) {
+    if (id === null || id === undefined) return;
+    if (pid !== undefined && pid !== null) BP.call("setOtherEntitySetting", pid, id, name, value);
+    else BP.call("setTargetedPlayerSettingForEveryone", id, name, value, true);
+  },
+  removeEnt: function (key) {
+    var e = this.ents[key];
+    if (!e) return;
+    delete this.ents[key];
+    this.kill(e.id);
+  },
+
+  spawnMob: function (cands, pos, name) {
     if (this.count >= BP.CFG.MESH_LIMIT) return null;
     var fns = ["attemptSpawnMob", "spawnMob"];
     for (var f = 0; f < fns.length; f++) {
       if (!BP.has(fns[f])) continue;
       for (var i = 0; i < cands.length; i++) {
         try {
-          var id = api[fns[f]](cands[i], pos[0], pos[1], pos[2]);
+          var id = api[fns[f]](cands[i], pos[0], pos[1], pos[2], name ? { name: name } : undefined);
           if (id !== null && id !== undefined && id !== false) {
             this.count++;
             this.tame(id);
@@ -196,7 +257,7 @@ BP.Mesh = {
   },
   kill: function (id) {
     if (id === null || id === undefined) return;
-    var fns = ["deleteEntity", "despawnMob", "killLifeform"];
+    var fns = ["deleteEntity", "deleteMeshEntity", "despawnMob", "killLifeform"];
     for (var i = 0; i < fns.length; i++) {
       if (!BP.has(fns[i])) continue;
       try { api[fns[i]](id); break; } catch (e) { }
@@ -204,21 +265,40 @@ BP.Mesh = {
     this.count = Math.max(0, this.count - 1);
   },
 
-  // A board piece / preview character: mob body, or block statue fallback.
-  piece: function (key, charDef, pos, owner, tag) {
+  // A board piece / preview character: Person mesh, else mob body, else block statue.
+  piece: function (key, charDef, pos, owner, tag, label) {
     this.remove(key);
-    var p = { mob: null, char: charDef, pos: pos.slice(), owner: owner, tag: tag || "", deadT: 0 };
-    p.mob = this.spawnMob(charDef.mobs, pos);
+    var p = { mob: null, ent: null, char: charDef, pos: pos.slice(), owner: owner, tag: tag || "", deadT: 0, label: label || null };
+    if (charDef.person) p.ent = this.spawnEnt("Person", { size: 1, pose: "standing", textures: { head: charDef.person } }, "");
+    if (p.ent === null) p.mob = this.spawnMob(charDef.mobs, pos);
     this.pieces[key] = p;
-    if (p.mob === null) this.drawStatue(key);
-    else BP.call("setPosition", p.mob, pos[0], pos[1], pos[2]);
+    var id = p.ent !== null ? p.ent : p.mob;
+    if (id === null) this.drawStatue(key);
+    else {
+      BP.call("setPosition", id, pos[0], pos[1], pos[2]);
+      this.labelPiece(key);
+    }
     return p;
+  },
+  // coloured name tag over a piece: label = { text, color }
+  labelPiece: function (key, label) {
+    var p = this.pieces[key];
+    if (!p) return;
+    if (label) p.label = label;
+    var id = p.ent !== null ? p.ent : p.mob;
+    if (id === null || !p.label) return;
+    this.entSetting(id, "nameTagInfo", {
+      content: [{ str: p.label.text, style: { color: p.label.color || "white", fontWeight: "bold" } }],
+      backgroundColor: "rgba(0,0,0,0.55)",
+      border: { colour: p.label.color || "white", style: "solid" }
+    });
   },
   movePiece: function (key, pos) {
     var p = this.pieces[key];
     if (!p) return;
     p.pos = pos.slice();
-    if (p.mob !== null) BP.call("setPosition", p.mob, pos[0], pos[1], pos[2]);
+    var id = p.ent !== null ? p.ent : p.mob;
+    if (id !== null) BP.call("setPosition", id, pos[0], pos[1], pos[2]);
     else this.drawStatue(key);
   },
   piecePos: function (key) { var p = this.pieces[key]; return p ? p.pos.slice() : null; },
@@ -231,14 +311,17 @@ BP.Mesh = {
     var p = this.pieces[key];
     if (!p) return;
     if (p.mob !== null) this.kill(p.mob);
+    if (p.ent !== null) this.kill(p.ent);
     this.clear("statue:" + key);
     delete this.pieces[key];
   },
   removeWhere: function (fn) {
-    var keys = Object.keys(this.pieces);
-    for (var i = 0; i < keys.length; i++) if (fn(this.pieces[keys[i]], keys[i])) this.remove(keys[i]);
+    var keys = Object.keys(this.pieces), i;
+    for (i = 0; i < keys.length; i++) if (fn(this.pieces[keys[i]], keys[i])) this.remove(keys[i]);
+    var ek = Object.keys(this.ents);
+    for (i = 0; i < ek.length; i++) if (fn(this.ents[ek[i]], ek[i])) this.removeEnt(ek[i]);
   },
-  removeByOwner: function (owner) { this.removeWhere(function (p) { return p.owner === owner; }); },
+  removeByOwner: function (owner) { this.removeWhere(function (p) { return p.owner !== null && p.owner !== undefined && p.owner === owner; }); },
   removeByTag: function (tag) { this.removeWhere(function (p) { return p.tag === tag; }); },
 
   // Keep mobs on their anchor and respawn bodies that despawned.
@@ -256,15 +339,14 @@ BP.Mesh = {
         p.deadT = BP.now;
         this.count = Math.max(0, this.count - 1);
         p.mob = this.spawnMob(p.char.mobs, p.pos);
-        if (p.mob === null) this.drawStatue(k);
+        if (p.mob === null) this.drawStatue(k); else this.labelPiece(k);
         continue;
       }
       var dx = pos[0] - p.pos[0], dy = pos[1] - p.pos[1], dz = pos[2] - p.pos[2];
       if (dx * dx + dy * dy + dz * dz > 0.12) BP.call("setPosition", p.mob, p.pos[0], p.pos[1], p.pos[2]);
     }
   },
-
-  // Block-built meshes (dice, star beacon, camera box, podium...).
+  // Block-built meshes (fallback dice / stars, doors, trap markers, podium, viewer booth).
   // draw() diffs against the previous cells so only changes hit the world.
   draw: function (key, cells) {
     var old = this.blocks[key] || {}, nw = {};
@@ -291,11 +373,12 @@ BP.Mesh = {
 
   // Full cleanup: every entity + every block mesh.
   removeAll: function () {
-    var keys = Object.keys(this.pieces);
+    var keys = Object.keys(this.pieces), ek = Object.keys(this.ents);
     for (var i = 0; i < keys.length; i++) this.remove(keys[i]);
+    for (var e = 0; e < ek.length; e++) this.removeEnt(ek[e]);
     var bk = Object.keys(this.blocks);
     for (var j = 0; j < bk.length; j++) this.clear(bk[j]);
     this.count = 0;
   },
-  stats: function () { return { entities: this.count, pieces: Object.keys(this.pieces).length, blockMeshes: Object.keys(this.blocks).length }; }
+  stats: function () { return { entities: this.count, pieces: Object.keys(this.pieces).length, meshEnts: Object.keys(this.ents).length, blockMeshes: Object.keys(this.blocks).length }; }
 };

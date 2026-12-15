@@ -2,7 +2,8 @@
 
 Bloxd Party is a 4-player party board game (dice, stars, items, minigames). It runs as one
 Bloxd.io **World Code** script. Step 1 = base system. Step 2 = every tile kind, 6 voted boards with
-their own gimmicks, 16 items, bonus stars. Later steps add the 20 minigames.
+their own gimmicks, 16 items, bonus stars. Step 3 = B key menu (shop UI), tilted party camera,
+3D command menu (mesh panels), detailed scenery on all 6 boards. Later steps add the 20 minigames.
 
 ## Build / test
 
@@ -10,7 +11,7 @@ their own gimmicks, 16 items, bonus stars. Later steps add the 20 minigames.
 node build.js            # src/*.js -> dist_world_code.js (light minify) + syntax check + emoji check
 node build.js --pretty   # same, keeps formatting (debugging)
 node build.js --terser   # strong minify (run `npm install` once first)
-node test/sim.js [turns] # layout rules + a full game on every board against a mock `api` (all PASS)
+node test/sim.js [turns] # real block names, layout + camera rules, a full game on every board (all PASS)
 npm test                 # build + sim
 ```
 
@@ -23,13 +24,16 @@ Paste the whole `dist_world_code.js` into the World Code editor. Never edit the 
 | `src/01_config.js` | `BP.CFG` constants, `BP.BLOCKS` (logical block -> candidate names), `BP.CHARS`, `BP.TILES`, `BP.KIND_QUOTA` |
 | `src/02_i18n.js` | `BP.I18N.ja/en`, `BP.t(pid,key,args)`, `BP.tl(lang,key,args)` (records gaps in `BP.missingKeys` as `lang:key`), name helpers |
 | `src/03_mesh_mgr.js` | `BP.call` (safe API), `BP.Sched` (timers), `BP.World` (validated setBlock, build queue, static layers), `BP.Mesh` (**the only owner of entities and block meshes**) |
-| `src/04_chars_ui.js` | `BP.UI` (HUD/chat), `BP.Menu` (left = move, right = confirm), `BP.Lobby` (pedestals: character, turns, language, start, stage vote) |
-| `src/05_board_core.js` | `BP.Board` (graph, geometry, doors, stars, traps), `BP.G` state, `BP.Game`, `BP.Cam`, `BP.Dice`, `BP.Move`, `BP.Roulette`, `BP.MG`, `BP.BONUS`, `BP.Results`, `BP.Flow` |
+| `src/04_chars_ui.js` | `BP.UI` (HUD/chat, styled text + icons + progress bar), `BP.Menu` (left = move, right = confirm), `BP.Lobby` (plaza, host NPC, previews, picks / votes / turns state) |
+| `src/05_board_core.js` | `BP.Board` (graph, geometry, doors, mesh stars, traps), `BP.G` state, `BP.Game`, `BP.Dice` (turn menu dice / item / map, mesh dice), `BP.Move`, `BP.Roulette`, `BP.MG`, `BP.BONUS`, `BP.Results`, `BP.Flow` |
 | `src/06_cpu_ai.js` | `BP.AI`: character pick, items (+ targets), branch, star, shop, ghost, minigame behaviour |
 | `src/07_main.js` | Bloxd callbacks, `BP.Input` routing, `!` chat commands, boot |
 | `src/08_stages.js` | `BP.Layout` (board DSL), `BP.Deco`, `BP.gim` / `BP.GS`, the 6 boards in `BP.STAGES` + `BP.STAGE_ORDER` |
 | `src/09_items.js` | `BP.ITEMS` (16 items) and `BP.Items` (give, menus, effects) |
 | `src/10_events.js` | `BP.Events`: pass events (star, shop, ghost) and every landing kind (lucky, bad, demon, chance, vs...) |
+| `src/11_view_ui.js` | `BP.Cam` (tilted `gameCamera` fixed mode, map overview, glass box fallback), `BP.MeshUI` (3D menu panels), `BP.BMenu` (B key -> shop UI lobby menu) |
+| `src/12_deco_kit.js` | `BP.Deco` prototype: seeded rng, shapes (disc, ring, dome, cone, arch...), occupancy (`free`, `claim`, `maxH`), prefabs (trees, fountain, gazebo, ship, train, roulette, slot tower, rocket, frame, scatter) |
+| `src/13_stage_art.js` | `BP.Art` helpers and the `decor` + shop `icon` of each of the 6 boards |
 
 Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + build board) -> Flow.start
 -> round (roundStart hook) -> turnOf (Dice) -> Move (branch / door / pass events) -> Events.land -> endTurn
@@ -41,7 +45,11 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
   Every callback body is wrapped in `BP.safeRun` so no exception ever reaches the engine.
 - Callbacks used: `tick`, `onPlayerJoin`, `onPlayerLeave`, `onPlayerClick(pid, wasAlt, x, y, z, block)`,
   `onPlayerAltAction`, `onPlayerChat` (return `false` = hide the `!command`), `onPlayerChangeBlock`
-  (`"preventChange"`), `onPlayerDamagingOtherPlayer` / `onPlayerDamagingMob` / `onMobDamagingPlayer` (`"preventDamage"`).
+  (`"preventChange"`), `onPlayerDamagingOtherPlayer` / `onPlayerDamagingMob` / `onMobDamagingPlayer` (`"preventDamage"`),
+  `onPlayerPressedButton` (B key custom button), `onPlayerBoughtShopItem` / `onPlayerToggledShopMenu` (B menu),
+  `onWorldAttemptChangeBlock` (returns `"preventChange"` for `FluidFlow`, so decorative water / lava never spreads).
+- Reference: the official API docs (github.com/Bloxdy/code-api). `test/bloxd_block_names.txt` and
+  `test/bloxd_item_names.txt` are copied from its block / item name lists; the simulator rejects any other name.
 - Only call an API through `BP.call("name", ...)` or after `BP.has("name")`. Optional or uncertain
   functions (`setCameraDirection`, `sendFlyingMiddleMessage`, `setMobSetting`, `isBlockInLoadedChunk`,
   `blockNameToBlockId`, `attemptSpawnMob`, `deleteEntity`, `despawnMob`) are always guarded and
@@ -49,19 +57,27 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 - Blocks: never write a raw block name in game code. Use a logical key from `BP.BLOCKS`
   (`BP.World.set(x,y,z,"BLUE")`). `BP.World` validates names (`blockNameToBlockId` when available,
   else try/catch on `setBlock`), falls back through the candidate list, and remembers which name works.
-  Candidate names are real Bloxd blocks (wool colours, Glass, Stone, Dirt, Grass, Maple Log/Leaves, Ice, Gold Block...).
+  Every candidate name must be in `test/bloxd_block_names.txt` (checked by the simulator).
 - Mobs: bodies use real Bloxd mob types (`Wolf`, `Bear`, `Stag`, `Cave Golem`, `Frost Golem`,
   `Draugr Knight/Zombie/Skeleton`, `Pig`, `Cow`, `Sheep`, `Deer`). Bloxd has no slime/wizard/ninja mob,
   so those characters use a stand-in body (see `BP.CHARS`). If no mob can spawn, `BP.Mesh` draws a
   2-block statue in the character colour, so the game always works.
 - Large builds go through `BP.World.enqueue` (`CFG.BUILD_BUDGET` setBlocks per tick), so one tick never does too much work.
   Unloaded chunks are retried later.
-- HUD uses `setClientOption(pid, "RightInfoText" | "middleTextUpper" | "middleTextLower", ...)`,
-  cached per player (only changed values are sent). Important events also go to chat.
+- HUD uses `setClientOption(pid, "RightInfoText" | "middleTextUpper" | "middleTextLower", ...)` with styled text,
+  Font Awesome icons and a `ProgressBar` (build progress), cached per player. Important events also go to chat.
+- Lobby input = B key only: `customButtons` (`keycode: "KeyB"`) -> `onPlayerPressedButton` -> `BP.BMenu.open` builds
+  per-player shop categories (`bp_start`, `bp_char`, `bp_stage`, `bp_set`) with `createShopItemForPlayer` and opens them
+  with `openShop`; "buying" an entry (cost 0) is the selection. Chat commands stay as a fallback.
+- Camera: `setClientOption(pid, "gameCamera", { mode: "fixed", position, lookAt, fov, blendInMs })`, looking towards +z
+  from behind and above (`CFG.CAM_ELEV`, `CAM_DIST`). Bodies wait in a sealed booth under the board. If the option
+  throws, `BP.Cam` falls back to the glass camera box + `setCameraDirection`. `mode: "default"` gives the camera back.
 
 ## Mesh / entity limit (400)
 
-- Only `BP.Mesh` spawns or deletes anything. `BP.Mesh.piece()` = character body (mob or statue).
+- Only `BP.Mesh` spawns or deletes anything. `BP.Mesh.piece()` = character body (Person mesh, else mob, else statue).
+  `BP.Mesh.ent(key, type, opts, pos, owner, tag)` = mesh entity (`attemptCreateMeshEntity`: Box / BloxdBlock / Person),
+  used for dice, stars, menu panels and the lobby host; `Mesh.entSetting` sets `nameTagInfo` per viewer.
   `BP.Mesh.draw(key, cells)` = block-built mesh (dice, star beacons, doors, trap markers, sky, camera box, podium) with diffing.
   When a mesh cell goes away, `Mesh.under()` restores what was below it (another mesh, else the static
   `World.base` cell, else Air), so meshes never punch holes in the board.
@@ -69,18 +85,26 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
   previous layer of that name; `World.setBase` repaints one cell (tide, tile repaint).
 - `CFG.MESH_LIMIT` (400) is a hard cap; when it is reached, pieces fall back to block statues.
 - Cleanup: `Flow.toLobby()` -> gimmick `cleanup`, `Board.clearStars`, traps, then `Mesh.removeAll()` (deletes every
-  entity with `deleteEntity`, falling back to `despawnMob`, and clears every block mesh).
+  entity with `deleteEntity`, falling back to `deleteMeshEntity` / `despawnMob`, and clears every block mesh).
   `onPlayerLeave` -> `Mesh.removeByOwner(pid)`. Server shutdown -> `removeAll()`. `!status` shows live counts.
 
-## Boards (`src/08_stages.js`)
+## Boards (`src/08_stages.js` layout + gimmick, `src/13_stage_art.js` scenery)
 
-- A stage = `{ key, color, theme, podium, doubleStar?, layout(L), decor(D), gimmick }` plus `stage_<key>` and `gimmick_<key>` text.
+- A stage = `{ key, color, theme, podium, doubleStar?, icon, layout(L), decor(D), gimmick }` plus `stage_<key>` and `gimmick_<key>` text.
+  `icon` is a real item name (B menu image).
 - Grid: one tile every `CFG.TILE_SPACING` (5) blocks; a tile is a 3x3 floor, joined by 2-block paths. Area 60x60.
 - `L.add(gx, gz, h, tags)`, `L.walk(from, "E3 S2+1 N1-2 W2=4")` (dir, steps, `+d`/`-d` height change per step, `=h` absolute),
   `L.link(a, b, {lock, tide})`, `L.tag` / `L.tagAt`. Tags: `start shop boo station stN.. cannon slot starc sea lava nightboo`.
   Untagged tiles get random kinds from `BP.KIND_QUOTA` every game.
-- Rules (checked by `test/sim.js`): 40-50 tiles, links only between grid neighbours, height 0-8 with steps <= 2,
-  3-4 free branches, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-6 star spots reachable without a key.
+- Rules (checked by `test/sim.js`): 40-50 tiles, links only between grid neighbours, height 0-10 with steps <= 3,
+  3-4 free branches, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-6 star spots reachable without a key,
+  a landmark taller than 12, and the camera check: rays from the turn camera and the map overview to the 9 cells
+  of every tile must not be blocked by opaque scenery (glass, water, lanterns, flowers, carpets count as see-through).
+- Scenery (`decor(D)`, local coordinates, floor y = -1, tile top y = h): use the deco kit. `Board.cells()` drops every
+  decor cell above a tile or path column and clips to the area, so props never cover the route. Put tall things on
+  the far side (+z) or the flanks; `D.free` / `D.claim` / `D.maxH` / `D.scatter` keep props off the route and low in
+  front of tiles. Call `D.seed(n)` first so a board is identical every build (layer diffing). Build cost is about
+  10-18k cells per board (`CFG.BUILD_BUDGET` per tick, progress shown in the HUD).
 - Gimmick hooks (all optional, called by `BP.gim(name, ...)`): `setup`, `roundStart(done)`, `roundEnd(turn, done)`,
   `turnStart(slot, done)`, `pass(slot, tile, cont) -> bool`, `land(slot, kind, done) -> bool`, `anyLand`, `happen(slot, done)`,
   `starPrice`, `demonMult`, `linkOpen(link)`, `kindOverride(tile)`, `extraBoo(tile)`, `hopArc(tile)`, `hud(lang)`, `cleanup`.
@@ -97,7 +121,7 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 
 ## Extension points (later steps)
 
-- Stages: see "Boards" above; add the key to `BP.STAGE_ORDER` (the lobby makes one vote pedestal per stage).
+- Stages: see "Boards" above; add the key to `BP.STAGE_ORDER` (the B menu lists one vote entry per stage).
 - Items: add to `BP.ITEMS` (`src/09_items.js`) + effect in `BP.Items.apply` + AI in `BP.AI.useItem/shop` + `it_<key>` text.
 - Minigames: `BP.MG.register({ key, start(st), tick(st), input(st, slot, alt), lower(st, lang) }, inPool)`,
   finish with `BP.MG.finish(gainsPerSlot)`. Add `mg_<key>` and `mg_rules_<key>` text. VS tiles reuse the pool.

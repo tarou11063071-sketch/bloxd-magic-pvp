@@ -156,8 +156,21 @@ BP.Board = {
   },
   cells: function () {
     var O = this.O, st = this.stage, th = st.theme, D = new BP.Deco(), out = [], i, k, y;
+    var A0 = BP.CFG.AREA_MIN, A1 = A0 + BP.CFG.AREA - 1;
     st.decor(D);
-    for (i = 0; i < D.cells.length; i++) { var c = D.cells[i]; out.push([O[0] + c[0], O[1] + c[1], O[2] + c[2], c[3]]); }
+    // keep every tile and path visible from above: no decoration above them
+    var top = {}, mark = function (x, z, h) { var id = x + "," + z; if (top[id] === undefined || h > top[id]) top[id] = h; };
+    for (i = 0; i < this.tiles.length; i++) {
+      var tc = this.corner(i);
+      for (var ax = 0; ax < 3; ax++) for (var az = 0; az < 3; az++) mark(tc[0] - O[0] + ax, tc[1] - O[2] + az, this.tiles[i].h);
+    }
+    for (k = 0; k < this.links.length; k++) this.pathCells(this.links[k]).forEach(function (p) { mark(p[0] - O[0], p[2] - O[2], p[1] - O[1]); });
+    for (i = 0; i < D.cells.length; i++) {
+      var c = D.cells[i], cx = Math.floor(c[0]), cy = Math.floor(c[1]), cz = Math.floor(c[2]), tp = top[cx + "," + cz];
+      if (tp !== undefined && cy > tp) continue;
+      if (cx < A0 || cx > A1 || cz < A0 || cz > A1) continue;
+      out.push([O[0] + cx, O[1] + cy, O[2] + cz, c[3]]);
+    }
     // supports
     if (th.supportMode !== "none" && th.support) {
       for (i = 0; i < this.tiles.length; i++) {
@@ -244,18 +257,34 @@ BP.Board = {
   redrawStars: function (old) {
     var i;
     for (i = 0; i < old.length; i++) this.paint(old[i]);
-    BP.Mesh.clear("star0"); BP.Mesh.clear("star1");
+    this.unstar();
     for (i = 0; i < this.stars.length; i++) {
       this.paint(this.stars[i].tile);
-      BP.Mesh.draw("star" + i, this.beaconCells(this.stars[i].tile));
+      if (!this.starMesh(i, this.stars[i].tile)) BP.Mesh.draw("star" + i, this.beaconCells(this.stars[i].tile));
     }
     this.computeDist();
+  },
+  // spinning gold block + light pillar (2 mesh entities per star)
+  starMesh: function (i, tile) {
+    var c = this.center(tile), base = this.O[1] + this.topH(tile) + 1;
+    var id = BP.Mesh.ent("star" + i, "BloxdBlock", { blockName: "Block of Gold", size: 1.6, autoRotate: true }, [c[0], base + 9, c[2]], null, "star");
+    if (id === null) return false;
+    BP.Mesh.entSetting(id, "nameTagInfo", {
+      content: [{ str: "STAR", style: { color: "#ffd94a", fontWeight: "bold", fontSize: "30px" } }],
+      backgroundColor: "rgba(60,40,0,0.7)", border: { colour: "#ffd94a", style: "glow" }
+    });
+    BP.Mesh.ent("beam" + i, "Box", { width: 0.45, height: 8, depth: 0.45, diffuseColor: [255, 236, 140], emissiveColor: [255, 210, 70] }, [c[0], base + 4, c[2]], null, "star");
+    return true;
+  },
+  unstar: function () {
+    BP.Mesh.clear("star0"); BP.Mesh.clear("star1");
+    BP.Mesh.removeByTag("star");
   },
   clearStars: function () {
     var old = this.starTiles();
     this.stars = [];
     for (var i = 0; i < old.length; i++) this.paint(old[i]);
-    BP.Mesh.clear("star0"); BP.Mesh.clear("star1");
+    this.unstar();
   },
 
   // ---- traps ----
@@ -331,64 +360,16 @@ BP.Game = {
 };
 
 // --------------------------------------------------------------------
-// Camera: a glass box above the board; every viewer stands in it
-// and looks down at the action (top-down view).
-// --------------------------------------------------------------------
-BP.Cam = {
-  pos: null, dir: [0, -1, 0.3], fx: 0, fz: 0, H: 30,
-
-  focus: function (fx, fz, H, fh) {
-    var O = BP.Board.O;
-    H = Math.round(BP.clamp(H, BP.CFG.CAM_MIN_H, BP.CFG.CAM_MAX_H));
-    var back = Math.round(H * 0.42);
-    var bx = Math.floor(fx), by = O[1] + H, bz = Math.floor(fz) - back, cells = [], x, z;
-    this.fx = fx; this.fz = fz; this.H = H;
-    for (x = -2; x <= 2; x++) for (z = -2; z <= 2; z++) {
-      if (Math.abs(x) <= 1 && Math.abs(z) <= 1) cells.push([bx + x, by, bz + z, "GLASS"]);
-      else { cells.push([bx + x, by + 1, bz + z, "GLASS"]); cells.push([bx + x, by + 2, bz + z, "GLASS"]); }
-    }
-    BP.Mesh.draw("cambox", cells);
-    this.pos = [bx + 0.5, by + 1.05, bz + 0.5];
-    var ex = fx - this.pos[0], ey = (O[1] + (fh || 0) + 1) - (by + 2.6), ez = fz - this.pos[2];
-    var len = Math.sqrt(ex * ex + ey * ey + ez * ez) || 1;
-    this.dir = [ex / len, ey / len, ez / len];
-    var ps = BP.online();
-    for (var i = 0; i < ps.length; i++) this.place(ps[i]);
-  },
-  place: function (pid) {
-    if (!this.pos) return;
-    BP.call("setPosition", pid, this.pos[0], this.pos[1], this.pos[2]);
-    BP.call("setCameraDirection", pid, this.dir);
-  },
-  // piece + nearest star in view
-  focusTurn: function (slot) {
-    var B = BP.Board, P = B.center(slot.tile), S = P, best = 1e9;
-    B.starTiles().forEach(function (t) {
-      var c = B.center(t), d = Math.abs(c[0] - P[0]) + Math.abs(c[2] - P[2]);
-      if (d < best) { best = d; S = c; }
-    });
-    var dx = S[0] - P[0], dz = S[2] - P[2], d = Math.sqrt(dx * dx + dz * dz);
-    var w = d > 30 ? 0.3 : 0.5;
-    this.focus(P[0] + dx * w, P[2] + dz * w, BP.CFG.CAM_MIN_H + d * 0.45, B.tiles[slot.tile].h);
-  },
-  follow: function (slot) {
-    var P = BP.Board.center(slot.tile), dx = P[0] - this.fx, dz = P[2] - this.fz;
-    if (Math.sqrt(dx * dx + dz * dz) > this.H * 0.45) this.focusTurn(slot);
-  },
-  focusTile: function (i, H) { var c = BP.Board.center(i); this.focus(c[0], c[2], H || 30, BP.Board.tiles[i].h); },
-  reset: function () { BP.Mesh.clear("cambox"); this.pos = null; }
-};
-
-// --------------------------------------------------------------------
 // Dice: big 5x5x5 block dice floating above the active piece.
 // --------------------------------------------------------------------
 BP.PIPS = { 1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8] };
 
 BP.Dice = {
   a: null,
+  tags: {},
 
   begin: function (slot, onDone) {
-    this.a = { slot: slot, n: 1, bonus: 0, fixed: 0, rolling: true, busy: false, frameT: 0, t0: BP.now, cpuAt: 0, itemUsed: false, onDone: onDone };
+    this.a = { slot: slot, n: 1, bonus: 0, fixed: 0, rolling: true, busy: false, frameT: 0, t0: BP.now, cpuAt: 0, itemUsed: false, onDone: onDone, wait: !slot.cpu, noMenuT: 0 };
     BP.Game.mark();
     if (slot.cursed) BP.UI.sayAll("cursed_notice", [BP.Game.label(slot)], "#c080ff");
     if (slot.cpu) {
@@ -396,11 +377,74 @@ BP.Dice = {
       if (plan) BP.Items.use(slot, plan.key, plan.target);
     } else {
       BP.Game.bigTo(slot, "your_turn_big");
+      this.turnMenu(slot);
     }
     this.drawRolling();
   },
-  reset: function () { this.a = null; BP.Mesh.clear("dice"); },
+  // human turn menu: dice / item / map (3D panels, see BP.MeshUI)
+  turnMenu: function (slot) {
+    var a = this.a, self = this;
+    if (!a || a.slot !== slot || !a.wait) return;
+    var canItem = slot.items.length > 0 && !a.itemUsed;
+    BP.Menu.open(slot, {
+      title: ["menu_turn"], def: 0, kind: "turn",
+      opts: [
+        { v: "dice", label: ["opt_dice"] },
+        { v: "item", label: [canItem ? "opt_item" : "opt_item_none", [slot.items.length]] },
+        { v: "map", label: ["opt_map"] }
+      ],
+      cpu: function () { return "dice"; },
+      onPick: function (v) {
+        if (self.a !== a) return;
+        a.noMenuT = BP.now;
+        if (v === "item") { if (canItem) BP.Items.openMenu(slot); return; }
+        if (v === "map") {
+          if (!slot.cpu) BP.UI.chat(slot.pid, BP.t(slot.pid, "map_hint"), "#aaddff");
+          BP.Cam.overview(BP.CFG.MAP_VIEW_MS, function () { if (self.a === a) a.noMenuT = BP.now; });
+          return;
+        }
+        a.wait = false;
+        a.t0 = BP.now;
+        BP.Game.bigTo(slot, "dice_go_big");
+        self.drawRolling();
+      }
+    });
+  },
+  reset: function () { this.a = null; this.hideAll(); },
+  hideAll: function () { BP.Mesh.removeByTag("dice"); BP.Mesh.clear("dice"); this.tags = {}; },
 
+  // ---- mesh dice: spinning Box entities with the number as a name tag ----
+  meshDice: function (tile, nums, col, spin) {
+    var B = BP.Board, c = B.center(tile), y = B.O[1] + B.topH(tile) + BP.CFG.DICE_Y + 1, k;
+    for (k = 0; k < nums.length; k++) {
+      var key = "dice" + k;
+      var id = BP.Mesh.ent(key, "Box", {
+        width: 2.2, height: 2.2, depth: 2.2, diffuseColor: col,
+        emissiveColor: [Math.floor(col[0] * 0.4), Math.floor(col[1] * 0.4), Math.floor(col[2] * 0.4)], autoRotate: !!spin
+      }, [c[0] + (k - (nums.length - 1) / 2) * 3, y, c[2]], null, "dice");
+      if (id === null) { BP.Mesh.removeByTag("dice"); this.tags = {}; return false; }
+      var str = String(nums[k]);
+      if (this.tags[key] !== id + ":" + str) {
+        this.tags[key] = id + ":" + str;
+        BP.Mesh.entSetting(id, "nameTagInfo", {
+          content: [{ str: str, style: { color: "#1a1a1a", fontWeight: "bold", fontSize: "44px" } }],
+          backgroundColor: "rgba(255,255,255,0.92)", border: { colour: "#ffd94a", style: "glow" }
+        });
+      }
+    }
+    for (k = nums.length; k < 3; k++) { BP.Mesh.removeEnt("dice" + k); delete this.tags["dice" + k]; }
+    BP.Mesh.clear("dice");
+    return true;
+  },
+  colorOf: function (shell) {
+    return { WHITE: [245, 245, 245], ORANGE: [255, 160, 60], PURPLE: [170, 90, 230], GOLD: [255, 215, 60] }[shell] || [245, 245, 245];
+  },
+  show: function (tile, nums, shell, spin) {
+    if (this.meshDice(tile, nums, this.colorOf(shell), spin)) return;
+    this.drawCubes(tile, nums.length, function (k) { var v = Math.max(1, Math.min(6, nums[k])); return [v, v, v, v, v]; }, shell);
+  },
+
+  // ---- block dice (fallback when mesh entities are unavailable) ----
   cubeCells: function (cx, cz, by, faces, shell) {
     var out = [];
     for (var x = 0; x < 5; x++) for (var y = 0; y < 5; y++) for (var z = 0; z < 5; z++) {
@@ -416,7 +460,6 @@ BP.Dice = {
     }
     return out;
   },
-  // draw n cubes over a tile; faceFn(k) -> [top, w, e, n, s]
   drawCubes: function (tile, n, faceFn, shell) {
     var B = BP.Board, c = B.corner(tile), by = B.O[1] + B.topH(tile) + BP.CFG.DICE_Y, cells = [];
     for (var k = 0; k < n; k++) {
@@ -425,28 +468,29 @@ BP.Dice = {
     }
     BP.Mesh.draw("dice", cells);
   },
+
   drawRolling: function () {
     var a = this.a;
-    if (a.fixed) { var f = Math.min(6, a.fixed); this.drawCubes(a.slot.tile, 1, function () { return [f, f, f, f, f]; }, "GOLD"); return; }
-    var hi = a.slot.cursed ? 3 : 6;
-    this.drawCubes(a.slot.tile, a.n, function () {
-      return [BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi)];
-    }, a.slot.cursed ? "PURPLE" : (a.bonus > 0 ? "ORANGE" : "WHITE"));
+    if (!a) return;
+    if (a.wait) { this.hideAll(); return; }
+    if (a.fixed) { this.show(a.slot.tile, [a.fixed], "GOLD", true); return; }
+    var hi = a.slot.cursed ? 3 : 6, nums = [];
+    for (var k = 0; k < a.n; k++) nums.push(BP.rand(1, hi));
+    this.show(a.slot.tile, nums, a.slot.cursed ? "PURPLE" : (a.bonus > 0 ? "ORANGE" : "WHITE"), true);
   },
   counter: function (slot, rem) {
-    if (rem <= 0) { BP.Mesh.clear("dice"); return; }
-    var v = Math.min(rem, 6);
-    this.drawCubes(slot.tile, 1, function () { return [v, v, v, v, v]; }, rem > 6 ? "ORANGE" : "WHITE");
+    if (rem <= 0) { this.hideAll(); return; }
+    this.show(slot.tile, [rem], rem > 6 ? "ORANGE" : "WHITE", false);
   },
   hit: function () {
     var a = this.a;
-    if (!a || !a.rolling || a.busy) return;
+    if (!a || !a.rolling || a.busy || a.wait) return;
     a.rolling = false;
     var vals = [], total = a.bonus, hi = a.slot.cursed ? 3 : 6;
     if (a.fixed) { vals = [a.fixed]; total += a.fixed; }
     else for (var k = 0; k < a.n; k++) { vals.push(BP.rand(1, hi)); total += vals[k]; }
     a.slot.cursed = false;
-    this.drawCubes(a.slot.tile, vals.length, function (k) { var v = Math.min(6, vals[k]); return [v, v, v, v, v]; }, "WHITE");
+    this.show(a.slot.tile, vals, "WHITE", false);
     var detail = vals.join("+") + (a.bonus ? "+" + a.bonus : "");
     BP.UI.sayAll("dice_result", [BP.Game.label(a.slot), total, detail], BP.SLOT_COLORS[a.slot.idx]);
     BP.Game.bigTo(a.slot, "dice_big", [total]);
@@ -462,8 +506,13 @@ BP.Dice = {
   tick: function () {
     var a = this.a;
     if (!a || !a.rolling) return;
-    if (BP.now - a.frameT >= BP.CFG.DICE_FRAME_MS) { a.frameT = BP.now; this.drawRolling(); }
-    if (a.busy || BP.Menu.isOpen(a.slot)) return;
+    if (BP.now - a.frameT >= BP.CFG.DICE_FRAME_MS) { a.frameT = BP.now; if (!a.wait) this.drawRolling(); }
+    if (a.busy || BP.Menu.isOpen(a.slot)) { a.noMenuT = BP.now; return; }
+    if (a.wait) {
+      // back to the turn menu after an item menu, an item effect or the map view
+      if (!BP.Cam.over && BP.now - a.noMenuT > 300) this.turnMenu(a.slot);
+      return;
+    }
     if (a.slot.cpu) {
       if (!a.cpuAt) a.cpuAt = BP.now + BP.rand(BP.CFG.CPU_HIT_MS[0], BP.CFG.CPU_HIT_MS[1]);
       if (BP.now >= a.cpuAt) this.hit();
@@ -853,7 +902,8 @@ BP.Flow = {
     BP.Game.mark();
     for (i = 0; i < G.slots.length; i++) {
       var s = G.slots[i];
-      BP.Mesh.piece(BP.Game.pieceKey(s), BP.charDef(s.char), BP.Board.slotPos(s.tile, i), null, "piece");
+      BP.Mesh.piece(BP.Game.pieceKey(s), BP.charDef(s.char), BP.Board.slotPos(s.tile, i), null, "piece",
+        { text: "P" + (i + 1) + " " + (s.cpu ? "CPU" : BP.playerName(s.pid)), color: BP.SLOT_COLORS[i] });
     }
     BP.Board.drawDoors();
     BP.gim("setup");
