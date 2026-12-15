@@ -1,145 +1,274 @@
 // ==================================================
 // 05_board_core.js
-// Board generation, game state, turn flow, dice, movement,
-// tile effects, items, star / shop, mini games, results, camera.
+// Board generation (from 08_stages.js layouts), game state, camera,
+// dice, movement, mini games, results and the main flow
+// (lobby -> vote -> build -> rounds -> results -> lobby).
+// Tile events live in 10_events.js, items in 09_items.js.
 // ==================================================
 
 // --------------------------------------------------------------------
 // Board
 // --------------------------------------------------------------------
 BP.Board = {
-  O: null, stage: null, tiles: [], nexts: [], D: [], starTile: -1, ready: false,
+  O: null, stage: null, tiles: [], links: [], outs: [], ins: [], D: [],
+  stars: [], traps: {}, ready: false, startTile: 0, built: null,
 
-  load: function (stageKey, O) {
-    var st = BP.STAGES[stageKey];
+  setOrigin: function (O) { this.O = O.slice(); },
+
+  // Build the logical board for a stage (kinds are re-rolled every time).
+  generate: function (stageKey) {
+    var st = BP.STAGES[stageKey], L = new BP.Layout();
+    st.layout(L);
     this.stage = st;
-    this.O = O.slice();
-    this.tiles = [];
-    this.nexts = [];
-    for (var i = 0; i < st.tiles.length; i++) {
-      this.tiles.push({ gx: st.tiles[i][0], gz: st.tiles[i][1], kind: st.tiles[i][2] });
-      this.nexts.push([]);
+    this.tiles = L.tiles;
+    this.links = L.links;
+    this.outs = []; this.ins = [];
+    for (var i = 0; i < this.tiles.length; i++) { this.outs.push([]); this.ins.push([]); }
+    for (var k = 0; k < this.links.length; k++) {
+      var lk = this.links[k];
+      lk.id = k;
+      this.outs[lk.a].push(lk);
+      this.ins[lk.b].push(lk);
     }
-    for (var a = 0; a < st.loop; a++) this.nexts[a].push((a + 1) % st.loop);
-    for (var l = 0; l < st.links.length; l++) this.nexts[st.links[l][0]].push(st.links[l][1]);
+    this.assignKinds();
+    this.stars = [];
+    this.traps = {};
     this.computeDist();
-    this.starTile = -1;
   },
+
+  assignKinds: function () {
+    var fixed = ["start", "shop", "boo", "station", "cannon", "slot", "blue"], free = [], i, k;
+    for (i = 0; i < this.tiles.length; i++) {
+      var t = this.tiles[i];
+      t.kind = null;
+      for (k = 0; k < fixed.length; k++) if (t.tags[fixed[k]]) { t.kind = fixed[k]; break; }
+      if (!t.kind && t.tags.starc) t.kind = "blue";
+      if (t.tags.start) this.startTile = i;
+      if (!t.kind) free.push(i);
+    }
+    var bag = [], n = free.length;
+    for (k = 1; k < BP.KIND_QUOTA.length; k++) {
+      var c = Math.max(1, Math.round(n * BP.KIND_QUOTA[k][1]));
+      for (var j = 0; j < c; j++) bag.push(BP.KIND_QUOTA[k][0]);
+    }
+    while (bag.length < n) bag.push("blue");
+    bag = BP.shuffle(bag).slice(0, n);
+    for (i = 0; i < free.length; i++) this.tiles[free[i]].kind = bag[i];
+  },
+
+  // Shortest distances over links that are open now (no locked doors).
   computeDist: function () {
-    var n = this.tiles.length;
+    var n = this.tiles.length, self = this;
     this.D = [];
     for (var s = 0; s < n; s++) {
       var d = [], q = [s];
       for (var k = 0; k < n; k++) d.push(-1);
       d[s] = 0;
       while (q.length) {
-        var u = q.shift(), nx = this.nexts[u];
-        for (var j = 0; j < nx.length; j++) if (d[nx[j]] < 0) { d[nx[j]] = d[u] + 1; q.push(nx[j]); }
+        var u = q.shift();
+        this.outs[u].forEach(function (lk) {
+          if (lk.lock || !self.linkOpen(lk) || d[lk.b] >= 0) return;
+          d[lk.b] = d[u] + 1;
+          q.push(lk.b);
+        });
       }
       this.D.push(d);
     }
   },
+  linkOpen: function (lk) { var r = BP.gim("linkOpen", lk); return r === undefined ? true : !!r; },
   dist: function (a, b) {
-    if (a < 0 || b < 0 || !this.D[a]) return 0;
+    if (a < 0 || b < 0 || !this.D[a]) return 99;
     var v = this.D[a][b];
     return v < 0 ? 99 : v;
   },
+  starTiles: function () { return this.stars.map(function (s) { return s.tile; }); },
+  starDist: function (from) {
+    var best = 99, st = this.starTiles();
+    for (var i = 0; i < st.length; i++) best = Math.min(best, this.dist(from, st[i]));
+    return best;
+  },
+  starAt: function (tile) {
+    for (var i = 0; i < this.stars.length; i++) if (this.stars[i].tile === tile) return this.stars[i];
+    return null;
+  },
+  // links a piece can take from a tile (reverse = against the arrows)
+  routes: function (tile, reverse) {
+    var self = this, list = reverse ? this.ins[tile] : this.outs[tile];
+    return list.filter(function (lk) { return self.linkOpen(lk); }).map(function (lk) {
+      return { to: reverse ? lk.a : lk.b, lock: lk.lock, link: lk };
+    });
+  },
+
+  // ---- geometry ----
   corner: function (i) {
     var t = this.tiles[i], sp = BP.CFG.TILE_SPACING;
     return [this.O[0] + t.gx * sp, this.O[2] + t.gz * sp];
   },
   center: function (i) {
     var c = this.corner(i);
-    return [c[0] + 1.5, this.O[1] + 1, c[1] + 1.5];
+    return [c[0] + 1.5, this.O[1] + this.tiles[i].h + 1, c[1] + 1.5];
   },
   slotPos: function (i, s) {
     var c = this.corner(i), off = [[0.5, 0.5], [2.5, 0.5], [0.5, 2.5], [2.5, 2.5]][s % 4];
-    return [c[0] + off[0], this.O[1] + 1.05, c[1] + off[1]];
+    return [c[0] + off[0], this.O[1] + this.tiles[i].h + 1.05, c[1] + off[1]];
+  },
+  // highest tile at the same grid cell (dice / star float above it)
+  topH: function (i) {
+    var t = this.tiles[i], h = t.h;
+    for (var k = 0; k < this.tiles.length; k++) if (this.tiles[k].gx === t.gx && this.tiles[k].gz === t.gz) h = Math.max(h, this.tiles[k].h);
+    return h;
   },
   kindAt: function (i) {
-    if (i === this.starTile) return "star";
-    return this.tiles[i] ? this.tiles[i].kind : "blue";
+    if (!this.tiles[i]) return "blue";
+    if (this.starAt(i)) return "star";
+    var o = BP.gim("kindOverride", i);
+    return o || this.tiles[i].kind;
   },
-  tileCells: function (i) {
-    var c = this.corner(i), def = BP.TILES[this.kindAt(i)], out = [];
-    for (var x = 0; x < 3; x++) for (var z = 0; z < 3; z++) {
-      out.push([c[0] + x, this.O[1], c[1] + z, (x === 1 && z === 1) ? def.center : def.block]);
-    }
-    return out;
+  isBoo: function (i) { return this.kindAt(i) === "boo" || !!BP.gim("extraBoo", i); },
+  stationKey: function (i) {
+    var tg = this.tiles[i].tags;
+    return tg.stN ? "N" : tg.stE ? "E" : tg.stS ? "S" : "W";
   },
-  paint: function (i) {
-    var cells = this.tileCells(i);
-    for (var k = 0; k < cells.length; k++) BP.World.set(cells[k][0], cells[k][1], cells[k][2], cells[k][3]);
-  },
-  buildCells: function () {
-    var O = this.O, st = this.stage, sp = BP.CFG.TILE_SPACING, cells = [], x, z, i;
-    var w = st.size[0] * sp + 2, h = st.size[1] * sp + 2, y = O[1];
-    for (x = -4; x <= w + 1; x++) for (z = -4; z <= h + 1; z++) {
-      cells.push([O[0] + x, y - 1, O[2] + z, "GRASS"]);
-      if (x === -4 || z === -4 || x === w + 1 || z === h + 1) cells.push([O[0] + x, y, O[2] + z, "LEAVES"]);
-    }
-    for (i = 0; i < st.ponds.length; i++) {
-      var p = st.ponds[i];
-      for (x = p[0]; x <= p[2]; x++) for (z = p[1]; z <= p[3]; z++) cells.push([O[0] + x, y - 1, O[2] + z, "POND"]);
-    }
-    for (i = 0; i < st.trees.length; i++) {
-      var tx = O[0] + st.trees[i][0], tz = O[2] + st.trees[i][1], k;
-      for (k = 0; k < 4; k++) cells.push([tx, y + k, tz, "LOG"]);
-      // max height y+4: the dice (y+5 and up) never overlaps a tree
-      for (x = -1; x <= 1; x++) for (z = -1; z <= 1; z++) {
-        if (x || z) cells.push([tx + x, y + 3, tz + z, "LEAVES"]);
-        cells.push([tx + x, y + 4, tz + z, "LEAVES"]);
-      }
-    }
-    // paths between connected tiles (1 wide)
-    for (i = 0; i < this.tiles.length; i++) {
-      for (var j = 0; j < this.nexts[i].length; j++) {
-        var a = this.corner(i), b = this.corner(this.nexts[i][j]);
-        var dx = Math.sign(b[0] - a[0]), dz = Math.sign(b[1] - a[1]);
-        var px = a[0] + 1 + dx * 2, pz = a[1] + 1 + dz * 2;
-        cells.push([px, y, pz, "PATH"]);
-      }
-    }
-    for (i = 0; i < this.tiles.length; i++) cells = cells.concat(this.tileCells(i));
-    return cells;
-  },
-  build: function (onDone) {
-    var self = this;
-    this.ready = false;
-    BP.World.enqueue(this.buildCells(), function () { self.ready = true; if (onDone) onDone(); });
-  },
-  beaconCells: function (i) {
-    var c = this.corner(i), x = c[0] + 1, z = c[1] + 1, y = this.O[1] + 12, out = [];
-    for (var k = -2; k <= 2; k++) { out.push([x + k, y, z, "GOLD"]); if (k) out.push([x, y, z + k, "GOLD"]); }
-    out.push([x, y + 1, z, "GOLD"]); out.push([x, y - 1, z, "GOLD"]); out.push([x, y + 2, z, "YELLOW"]);
-    return out;
-  },
-  // Move the star to a random candidate (never the same tile, avoid pieces).
-  placeStar: function () {
-    var old = this.starTile, cands = this.stage.starCandidates.filter(function (t) { return t !== old; });
-    var free = cands.filter(function (t) {
-      for (var s = 0; s < BP.G.slots.length; s++) if (BP.G.slots[s].tile === t) return false;
-      return true;
-    });
-    var t = BP.pick(free.length ? free : cands);
-    this.starTile = t;
-    if (old >= 0) this.paint(old);
-    this.paint(t);
-    BP.Mesh.draw("star", this.beaconCells(t));
-  },
-  unstar: function () {
-    var old = this.starTile;
-    this.starTile = -1;
-    if (old >= 0) this.paint(old);
-    BP.Mesh.clear("star");
-  },
-  // direction word key for the branch menu
   dirKey: function (from, to) {
     var a = this.tiles[from], b = this.tiles[to];
+    if (b.h - a.h >= 2) return "dir_up";
+    if (a.h - b.h >= 2) return "dir_down";
     if (b.gx > a.gx) return "dir_e";
     if (b.gx < a.gx) return "dir_w";
     if (b.gz > a.gz) return "dir_s";
     return "dir_n";
+  },
+
+  // ---- static cells ----
+  tileCells: function (i) {
+    var c = this.corner(i), def = BP.TILES[this.kindAt(i)] || BP.TILES.blue, y = this.O[1] + this.tiles[i].h, out = [];
+    for (var x = 0; x < 3; x++) for (var z = 0; z < 3; z++) out.push([c[0] + x, y, c[1] + z, (x === 1 && z === 1) ? def.center : def.block]);
+    return out;
+  },
+  pathCells: function (lk) {
+    var A = this.tiles[lk.a], B = this.tiles[lk.b], ca = this.corner(lk.a);
+    var dx = B.gx - A.gx, dz = B.gz - A.gz, out = [];
+    for (var k = 1; k <= 2; k++) {
+      var h = Math.round(A.h + (B.h - A.h) * k / 3);
+      out.push([ca[0] + 1 + dx * (1 + k), this.O[1] + h, ca[1] + 1 + dz * (1 + k)]);
+    }
+    return out;
+  },
+  cells: function () {
+    var O = this.O, st = this.stage, th = st.theme, D = new BP.Deco(), out = [], i, k, y;
+    st.decor(D);
+    for (i = 0; i < D.cells.length; i++) { var c = D.cells[i]; out.push([O[0] + c[0], O[1] + c[1], O[2] + c[2], c[3]]); }
+    // supports
+    if (th.supportMode !== "none" && th.support) {
+      for (i = 0; i < this.tiles.length; i++) {
+        var t = this.tiles[i];
+        if (t.h <= 0) continue;
+        var under = false;
+        for (k = 0; k < this.tiles.length; k++) if (k !== i && this.tiles[k].gx === t.gx && this.tiles[k].gz === t.gz && this.tiles[k].h < t.h) under = true;
+        var cr = this.corner(i);
+        if (under || th.supportMode === "pillar") {
+          if (!under) for (y = 0; y < t.h; y++) out.push([cr[0] + 1, O[1] + y, cr[1] + 1, th.support]);
+          continue;
+        }
+        for (var x = 0; x < 3; x++) for (var z = 0; z < 3; z++) for (y = 0; y < t.h; y++) out.push([cr[0] + x, O[1] + y, cr[1] + z, th.support]);
+      }
+    }
+    for (k = 0; k < this.links.length; k++) {
+      var pc = this.pathCells(this.links[k]);
+      for (i = 0; i < pc.length; i++) out.push([pc[i][0], pc[i][1], pc[i][2], th.path]);
+    }
+    for (i = 0; i < this.tiles.length; i++) out = out.concat(this.tileCells(i));
+    return out;
+  },
+  build: function (onDone) {
+    var self = this;
+    this.ready = false;
+    this.built = this.stage.key;
+    BP.World.buildLayer("board", this.cells(), function () { self.ready = true; if (onDone) onDone(); });
+  },
+  paint: function (i) {
+    var cells = this.tileCells(i);
+    for (var k = 0; k < cells.length; k++) BP.World.setBase("board", cells[k][0], cells[k][1], cells[k][2], cells[k][3]);
+  },
+
+  // ---- doors (block mesh per locked link) ----
+  drawDoors: function () {
+    var self = this;
+    this.links.forEach(function (lk) { if (lk.lock) self.door(lk, true); });
+  },
+  door: function (lk, closed) {
+    var key = "door:" + lk.id;
+    if (!closed) { BP.Mesh.clear(key); return; }
+    var p = this.pathCells(lk)[0], A = this.tiles[lk.a], B = this.tiles[lk.b];
+    var sx = B.gz !== A.gz ? 1 : 0, sz = B.gx !== A.gx ? 1 : 0, cells = [];
+    for (var k = -1; k <= 1; k++) for (var y = 1; y <= 2; y++) cells.push([p[0] + sx * k, p[1] + y, p[2] + sz * k, this.stage.theme.door]);
+    BP.Mesh.draw(key, cells);
+  },
+
+  // ---- stars ----
+  beaconCells: function (i, fake) {
+    var c = this.corner(i), x = c[0] + 1, z = c[1] + 1, y = this.O[1] + this.topH(i) + 11, out = [];
+    for (var k = -2; k <= 2; k++) { out.push([x + k, y, z, "GOLD"]); if (k) out.push([x, y, z + k, "GOLD"]); }
+    out.push([x, y + 1, z, "GOLD"]); out.push([x, y - 1, z, "GOLD"]); out.push([x, y + 2, z, "YELLOW"]);
+    return out;
+  },
+  freeCandidates: function (exclude) {
+    var occupied = {};
+    BP.G.slots.forEach(function (s) { occupied[s.tile] = true; });
+    var self = this, all = [];
+    this.tiles.forEach(function (t, i) { if (t.tags.starc && exclude.indexOf(i) < 0) all.push(i); });
+    var free = all.filter(function (i) { return !occupied[i]; });
+    return free.length ? free : (all.length ? all : [0]);
+  },
+  // Place (or move) every star. Double-star stages get 1 real + 1 fake.
+  placeStars: function () {
+    var old = this.starTiles(), i;
+    var n = this.stage.doubleStar ? 2 : 1, picks = [], pool = this.freeCandidates(old);
+    for (i = 0; i < n; i++) {
+      if (!pool.length) pool = this.freeCandidates(picks);
+      var t = BP.pick(pool);
+      picks.push(t);
+      pool = pool.filter(function (x) { return x !== t; });
+    }
+    var fakeIdx = n === 2 ? BP.rand(0, 1) : -1;
+    this.stars = picks.map(function (t, k) { return { tile: t, fake: k === fakeIdx }; });
+    this.redrawStars(old);
+  },
+  // move one star (the fake after it exploded)
+  moveStar: function (star) {
+    var old = this.starTiles();
+    var pool = this.freeCandidates(old);
+    star.tile = BP.pick(pool);
+    this.redrawStars(old);
+  },
+  redrawStars: function (old) {
+    var i;
+    for (i = 0; i < old.length; i++) this.paint(old[i]);
+    BP.Mesh.clear("star0"); BP.Mesh.clear("star1");
+    for (i = 0; i < this.stars.length; i++) {
+      this.paint(this.stars[i].tile);
+      BP.Mesh.draw("star" + i, this.beaconCells(this.stars[i].tile));
+    }
+    this.computeDist();
+  },
+  clearStars: function () {
+    var old = this.starTiles();
+    this.stars = [];
+    for (var i = 0; i < old.length; i++) this.paint(old[i]);
+    BP.Mesh.clear("star0"); BP.Mesh.clear("star1");
+  },
+
+  // ---- traps ----
+  setTrap: function (tile, owner, type) {
+    this.traps[tile] = { owner: owner, type: type };
+    var c = this.corner(tile);
+    BP.Mesh.draw("trap:" + tile, [[c[0] + 1, this.O[1] + this.tiles[tile].h + 1, c[1] + 1, type === "coin_trap" ? "RED" : "MAGENTA"]]);
+  },
+  takeTrap: function (tile) {
+    var t = this.traps[tile];
+    delete this.traps[tile];
+    BP.Mesh.clear("trap:" + tile);
+    return t;
   }
 };
 
@@ -148,7 +277,7 @@ BP.Board = {
 // --------------------------------------------------------------------
 BP.G = {
   phase: "boot", slots: [], order: [], turn: 1, maxTurns: 10, cur: 0, active: -1,
-  moveLeft: 0, status: null, sub: null, progressT: 0
+  moveLeft: 0, status: null, sub: null, progressT: 0, st: {}, voteEnd: 0, stageKey: null
 };
 
 BP.Game = {
@@ -159,9 +288,10 @@ BP.Game = {
     return null;
   },
   activeSlot: function () { var G = BP.G; return G.active >= 0 ? G.slots[G.active] : null; },
+  inGame: function () { var p = BP.G.phase; return p === "play" || p === "minigame" || p === "results"; },
   isLastTurns: function () {
     var G = BP.G;
-    return G.phase !== "lobby" && G.turn > G.maxTurns - BP.CFG.LAST_TURNS_BONUS && G.turn <= G.maxTurns;
+    return BP.Game.inGame() && G.turn > G.maxTurns - BP.CFG.LAST_TURNS_BONUS && G.turn <= G.maxTurns;
   },
   ranking: function () {
     var arr = BP.G.slots.slice().sort(function (a, b) { return (b.stars - a.stars) || (b.coins - a.coins) || (a.idx - b.idx); });
@@ -176,6 +306,14 @@ BP.Game = {
     if (slot.coins > slot.maxCoins) slot.maxCoins = slot.coins;
     return slot.coins - before;
   },
+  // move coins between players, returns the amount moved
+  transfer: function (from, to, n) {
+    var m = Math.min(n, from.coins);
+    from.coins -= m;
+    BP.Game.addCoins(to, m);
+    return m;
+  },
+  starPrice: function () { var p = BP.gim("starPrice"); return typeof p === "number" ? p : BP.CFG.STAR_PRICE; },
   label: function (slot) {
     return function (lang) { return BP.charName(lang, slot.char) + " (" + (slot.cpu ? "CPU" : BP.playerName(slot.pid)) + ")"; };
   },
@@ -183,7 +321,12 @@ BP.Game = {
   placePiece: function (slot) {
     BP.Mesh.movePiece(this.pieceKey(slot), BP.Board.slotPos(slot.tile, slot.idx));
   },
-  humanSlots: function () { return BP.G.slots.filter(function (s) { return !s.cpu; }); },
+  warp: function (slot, tile) {
+    slot.tile = tile;
+    this.placePiece(slot);
+    BP.Cam.focusTurn(slot);
+  },
+  rivals: function (slot) { return BP.G.slots.filter(function (s) { return s !== slot; }); },
   bigTo: function (slot, key, args) { if (!slot.cpu) BP.UI.big(slot.pid, BP.t(slot.pid, key, args)); }
 };
 
@@ -192,12 +335,12 @@ BP.Game = {
 // and looks down at the action (top-down view).
 // --------------------------------------------------------------------
 BP.Cam = {
-  pos: null, dir: [0, -1, 0.3], fx: 0, fz: 0, H: 20,
+  pos: null, dir: [0, -1, 0.3], fx: 0, fz: 0, H: 30,
 
-  focus: function (fx, fz, H) {
+  focus: function (fx, fz, H, fh) {
     var O = BP.Board.O;
     H = Math.round(BP.clamp(H, BP.CFG.CAM_MIN_H, BP.CFG.CAM_MAX_H));
-    var back = Math.round(H * 0.45);
+    var back = Math.round(H * 0.42);
     var bx = Math.floor(fx), by = O[1] + H, bz = Math.floor(fz) - back, cells = [], x, z;
     this.fx = fx; this.fz = fz; this.H = H;
     for (x = -2; x <= 2; x++) for (z = -2; z <= 2; z++) {
@@ -206,7 +349,7 @@ BP.Cam = {
     }
     BP.Mesh.draw("cambox", cells);
     this.pos = [bx + 0.5, by + 1.05, bz + 0.5];
-    var ex = fx - this.pos[0], ey = (O[1] + 1) - (by + 2.6), ez = fz - this.pos[2];
+    var ex = fx - this.pos[0], ey = (O[1] + (fh || 0) + 1) - (by + 2.6), ez = fz - this.pos[2];
     var len = Math.sqrt(ex * ex + ey * ey + ez * ez) || 1;
     this.dir = [ex / len, ey / len, ez / len];
     var ps = BP.online();
@@ -217,18 +360,22 @@ BP.Cam = {
     BP.call("setPosition", pid, this.pos[0], this.pos[1], this.pos[2]);
     BP.call("setCameraDirection", pid, this.dir);
   },
+  // piece + nearest star in view
   focusTurn: function (slot) {
-    var P = BP.Board.center(slot.tile);
-    var S = BP.Board.starTile >= 0 ? BP.Board.center(BP.Board.starTile) : P;
+    var B = BP.Board, P = B.center(slot.tile), S = P, best = 1e9;
+    B.starTiles().forEach(function (t) {
+      var c = B.center(t), d = Math.abs(c[0] - P[0]) + Math.abs(c[2] - P[2]);
+      if (d < best) { best = d; S = c; }
+    });
     var dx = S[0] - P[0], dz = S[2] - P[2], d = Math.sqrt(dx * dx + dz * dz);
-    var w = d > 26 ? 0.3 : 0.5;
-    this.focus(P[0] + dx * w, P[2] + dz * w, BP.CFG.CAM_MIN_H + d * 0.45);
+    var w = d > 30 ? 0.3 : 0.5;
+    this.focus(P[0] + dx * w, P[2] + dz * w, BP.CFG.CAM_MIN_H + d * 0.45, B.tiles[slot.tile].h);
   },
   follow: function (slot) {
     var P = BP.Board.center(slot.tile), dx = P[0] - this.fx, dz = P[2] - this.fz;
-    if (Math.sqrt(dx * dx + dz * dz) > this.H * 0.55) this.focusTurn(slot);
+    if (Math.sqrt(dx * dx + dz * dz) > this.H * 0.45) this.focusTurn(slot);
   },
-  focusTile: function (i, H) { var c = BP.Board.center(i); this.focus(c[0], c[2], H || 20); },
+  focusTile: function (i, H) { var c = BP.Board.center(i); this.focus(c[0], c[2], H || 30, BP.Board.tiles[i].h); },
   reset: function () { BP.Mesh.clear("cambox"); this.pos = null; }
 };
 
@@ -241,11 +388,12 @@ BP.Dice = {
   a: null,
 
   begin: function (slot, onDone) {
-    this.a = { slot: slot, n: 1, bonus: 0, rolling: true, frameT: 0, t0: BP.now, cpuAt: 0, itemUsed: false, onDone: onDone };
+    this.a = { slot: slot, n: 1, bonus: 0, fixed: 0, rolling: true, busy: false, frameT: 0, t0: BP.now, cpuAt: 0, itemUsed: false, onDone: onDone };
     BP.Game.mark();
+    if (slot.cursed) BP.UI.sayAll("cursed_notice", [BP.Game.label(slot)], "#c080ff");
     if (slot.cpu) {
-      var it = BP.AI.useItem(slot);
-      if (it) BP.Items.use(slot, it);
+      var plan = BP.AI.useItem(slot);
+      if (plan) BP.Items.use(slot, plan.key, plan.target);
     } else {
       BP.Game.bigTo(slot, "your_turn_big");
     }
@@ -253,8 +401,8 @@ BP.Dice = {
   },
   reset: function () { this.a = null; BP.Mesh.clear("dice"); },
 
-  cubeCells: function (cx, cz, faces, shell) {
-    var by = BP.Board.O[1] + BP.CFG.DICE_Y, out = [];
+  cubeCells: function (cx, cz, by, faces, shell) {
+    var out = [];
     for (var x = 0; x < 5; x++) for (var y = 0; y < 5; y++) for (var z = 0; z < 5; z++) {
       if (!(x === 0 || x === 4 || y === 0 || y === 4 || z === 0 || z === 4)) continue;
       var v = 0, r = -1, c = -1, inX = x >= 1 && x <= 3, inY = y >= 1 && y <= 3, inZ = z >= 1 && z <= 3;
@@ -270,18 +418,20 @@ BP.Dice = {
   },
   // draw n cubes over a tile; faceFn(k) -> [top, w, e, n, s]
   drawCubes: function (tile, n, faceFn, shell) {
-    var c = BP.Board.corner(tile), cells = [];
+    var B = BP.Board, c = B.corner(tile), by = B.O[1] + B.topH(tile) + BP.CFG.DICE_Y, cells = [];
     for (var k = 0; k < n; k++) {
       var off = Math.round((k - (n - 1) / 2) * 6);
-      cells = cells.concat(this.cubeCells(c[0] + 1 + off, c[1] + 1, faceFn(k), shell));
+      cells = cells.concat(this.cubeCells(c[0] + 1 + off, c[1] + 1, by, faceFn(k), shell));
     }
     BP.Mesh.draw("dice", cells);
   },
   drawRolling: function () {
     var a = this.a;
+    if (a.fixed) { var f = Math.min(6, a.fixed); this.drawCubes(a.slot.tile, 1, function () { return [f, f, f, f, f]; }, "GOLD"); return; }
+    var hi = a.slot.cursed ? 3 : 6;
     this.drawCubes(a.slot.tile, a.n, function () {
-      return [BP.rand(1, 6), BP.rand(1, 6), BP.rand(1, 6), BP.rand(1, 6), BP.rand(1, 6)];
-    }, a.bonus > 0 ? "ORANGE" : "WHITE");
+      return [BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi), BP.rand(1, hi)];
+    }, a.slot.cursed ? "PURPLE" : (a.bonus > 0 ? "ORANGE" : "WHITE"));
   },
   counter: function (slot, rem) {
     if (rem <= 0) { BP.Mesh.clear("dice"); return; }
@@ -290,11 +440,13 @@ BP.Dice = {
   },
   hit: function () {
     var a = this.a;
-    if (!a || !a.rolling) return;
+    if (!a || !a.rolling || a.busy) return;
     a.rolling = false;
-    var vals = [], total = a.bonus;
-    for (var k = 0; k < a.n; k++) { vals.push(BP.rand(1, 6)); total += vals[k]; }
-    this.drawCubes(a.slot.tile, a.n, function (k) { var v = vals[k]; return [v, v, v, v, v]; }, "WHITE");
+    var vals = [], total = a.bonus, hi = a.slot.cursed ? 3 : 6;
+    if (a.fixed) { vals = [a.fixed]; total += a.fixed; }
+    else for (var k = 0; k < a.n; k++) { vals.push(BP.rand(1, hi)); total += vals[k]; }
+    a.slot.cursed = false;
+    this.drawCubes(a.slot.tile, vals.length, function (k) { var v = Math.min(6, vals[k]); return [v, v, v, v, v]; }, "WHITE");
     var detail = vals.join("+") + (a.bonus ? "+" + a.bonus : "");
     BP.UI.sayAll("dice_result", [BP.Game.label(a.slot), total, detail], BP.SLOT_COLORS[a.slot.idx]);
     BP.Game.bigTo(a.slot, "dice_big", [total]);
@@ -311,78 +463,22 @@ BP.Dice = {
     var a = this.a;
     if (!a || !a.rolling) return;
     if (BP.now - a.frameT >= BP.CFG.DICE_FRAME_MS) { a.frameT = BP.now; this.drawRolling(); }
+    if (a.busy || BP.Menu.isOpen(a.slot)) return;
     if (a.slot.cpu) {
-      if (BP.Menu.isOpen(a.slot)) return;
       if (!a.cpuAt) a.cpuAt = BP.now + BP.rand(BP.CFG.CPU_HIT_MS[0], BP.CFG.CPU_HIT_MS[1]);
       if (BP.now >= a.cpuAt) this.hit();
-    } else if (BP.now - a.t0 > BP.CFG.HUMAN_DICE_TIMEOUT && !BP.Menu.isOpen(a.slot)) {
+    } else if (BP.now - a.t0 > BP.CFG.HUMAN_DICE_TIMEOUT) {
       this.hit();
     }
   }
 };
 
 // --------------------------------------------------------------------
-// Items
-// --------------------------------------------------------------------
-BP.Items = {
-  def: function (key) {
-    for (var i = 0; i < BP.ITEMS.length; i++) if (BP.ITEMS[i].key === key) return BP.ITEMS[i];
-    return BP.ITEMS[0];
-  },
-  nameFn: function (key) { return function (lang) { return BP.itemName(lang, key); }; },
-  random: function () {
-    var sum = 0, i;
-    for (i = 0; i < BP.ITEMS.length; i++) sum += BP.ITEMS[i].weight;
-    var r = Math.random() * sum;
-    for (i = 0; i < BP.ITEMS.length; i++) { r -= BP.ITEMS[i].weight; if (r < 0) return BP.ITEMS[i].key; }
-    return BP.ITEMS[0].key;
-  },
-  give: function (slot, key) {
-    if (slot.items.length >= BP.CFG.MAX_ITEMS) return false;
-    slot.items.push(key);
-    return true;
-  },
-  // Use an item during the dice phase. Returns true when used.
-  use: function (slot, key) {
-    var a = BP.Dice.a;
-    var at = slot.items.indexOf(key);
-    if (!a || a.slot !== slot || !a.rolling || a.itemUsed || at < 0) return false;
-    slot.items.splice(at, 1);
-    a.itemUsed = true;
-    BP.UI.sayAll("item_used", [BP.Game.label(slot), this.nameFn(key)], "#ffe066");
-    if (key === "double") a.n = 2;
-    else if (key === "triple") a.n = 3;
-    else if (key === "boots") a.bonus += 3;
-    else if (key === "magnet") {
-      var others = BP.G.slots.filter(function (s) { return s !== slot; });
-      others.sort(function (x, y) { return y.coins - x.coins; });
-      var target = others[0], n = Math.min(5, target.coins);
-      BP.Game.addCoins(target, -n);
-      BP.Game.addCoins(slot, n);
-      BP.UI.sayAll("item_magnet", [BP.Game.label(slot), BP.Game.label(target), n], "#ffe066");
-    }
-    BP.Game.mark();
-    return true;
-  },
-  openMenu: function (slot) {
-    var a = BP.Dice.a;
-    if (!a || a.slot !== slot || a.itemUsed || !slot.items.length) return;
-    var opts = slot.items.map(function (k) { return { label: BP.Items.nameFn(k), v: k }; });
-    opts.push({ label: ["opt_cancel"], v: null });
-    BP.Menu.open(slot, {
-      title: ["menu_items"], opts: opts, def: opts.length - 1,
-      cpu: function () { return BP.AI.useItem(slot); },
-      onPick: function (v) { if (v) BP.Items.use(slot, v); }
-    });
-  }
-};
-
-// --------------------------------------------------------------------
-// Movement
+// Movement (branches, key doors, tide links, reverse running)
 // --------------------------------------------------------------------
 BP.Move = {
   run: function (slot, steps, done) {
-    var st = { slot: slot, rem: steps, done: done };
+    var st = { slot: slot, rem: steps, done: done, reverse: !!slot.reverse };
     BP.G.moveLeft = steps;
     BP.Dice.counter(slot, steps);
     this.step(st);
@@ -392,34 +488,50 @@ BP.Move = {
     BP.G.moveLeft = st.rem;
     BP.Game.mark();
     if (st.rem <= 0) { BP.Dice.counter(slot, 0); st.done(); return; }
-    var nx = BP.Board.nexts[slot.tile];
-    if (nx.length > 1) {
-      var from = slot.tile;
-      BP.G.status = ["st_branch", [BP.Game.label(slot)]];
-      BP.Menu.open(slot, {
-        title: ["menu_branch", [st.rem]],
-        opts: nx.map(function (t) {
-          return { v: t, label: function (lang) { return BP.tl(lang, BP.Board.dirKey(from, t)) + " " + BP.tl(lang, "dist_star", [BP.Board.dist(t, BP.Board.starTile) + 1]); } };
-        }),
-        cpu: function () { return BP.AI.branch(slot, nx); },
-        onPick: function (t) { BP.G.status = ["st_moving", [BP.Game.label(slot)]]; BP.Move.hop(st, t); }
-      });
-      return;
-    }
-    this.hop(st, nx[0]);
+    var routes = BP.Board.routes(slot.tile, st.reverse);
+    var hasKey = slot.items.indexOf("key") >= 0;
+    var choices = routes.filter(function (r) { return !r.lock || hasKey; });
+    if (!choices.length) choices = routes.filter(function (r) { return !r.lock; });
+    if (!choices.length) { st.rem = 0; this.step(st); return; }
+    if (choices.length === 1 && !choices[0].lock) { this.hop(st, choices[0]); return; }
+    var from = slot.tile;
+    BP.G.status = ["st_branch", [BP.Game.label(slot)]];
+    BP.Menu.open(slot, {
+      title: ["menu_branch", [st.rem]],
+      opts: choices.map(function (r, i) {
+        return {
+          v: i, label: function (lang) {
+            var s = BP.tl(lang, BP.Board.dirKey(from, r.to)) + " " + BP.tl(lang, "dist_star", [BP.Board.starDist(r.to) + 1]);
+            return r.lock ? BP.tl(lang, "opt_door") + " " + s : s;
+          }
+        };
+      }),
+      cpu: function () { return BP.AI.branch(slot, choices); },
+      onPick: function (i) { BP.G.status = ["st_moving", [BP.Game.label(slot)]]; BP.Move.hop(st, choices[i]); }
+    });
   },
-  hop: function (st, to) {
-    var slot = st.slot, key = BP.Game.pieceKey(slot);
+  hop: function (st, route) {
+    var slot = st.slot, key = BP.Game.pieceKey(slot), to = route.to;
+    if (route.lock) {
+      var ki = slot.items.indexOf("key");
+      if (ki >= 0) slot.items.splice(ki, 1);
+      slot.itemsUsed++;
+      BP.UI.sayAll("door_open", [BP.Game.label(slot)], "#ffd700");
+      BP.Board.door(route.link, false);
+    }
     var from = BP.Mesh.piecePos(key) || BP.Board.slotPos(slot.tile, slot.idx);
-    var dest = BP.Board.slotPos(to, slot.idx), n = BP.CFG.HOP_SUBSTEPS, dt = BP.CFG.STEP_MS / n;
+    var dest = BP.Board.slotPos(to, slot.idx), n = BP.CFG.HOP_SUBSTEPS;
+    var arc = BP.gim("hopArc", to) || 1.2, dt = BP.CFG.STEP_MS / n * (arc > 2 ? 1.4 : 1);
     var sub = function (k) {
       var t = k / n;
-      BP.Mesh.movePiece(key, [from[0] + (dest[0] - from[0]) * t, from[1] + (dest[1] - from[1]) * t + Math.sin(Math.PI * t) * 1.2, from[2] + (dest[2] - from[2]) * t]);
+      BP.Mesh.movePiece(key, [from[0] + (dest[0] - from[0]) * t, from[1] + (dest[1] - from[1]) * t + Math.sin(Math.PI * t) * arc, from[2] + (dest[2] - from[2]) * t]);
     };
     for (var k = 1; k < n; k++) BP.Sched.after(dt * k, (function (kk) { return function () { sub(kk); }; })(k));
     BP.Sched.after(dt * n, function () {
       BP.Mesh.movePiece(key, dest);
+      if (route.lock) BP.Board.door(route.link, true);
       slot.tile = to;
+      slot.traveled++;
       st.rem--;
       BP.G.moveLeft = st.rem;
       BP.Dice.counter(slot, st.rem);
@@ -430,164 +542,27 @@ BP.Move = {
 };
 
 // --------------------------------------------------------------------
-// Tile events (passing + landing), star, shop
+// Roulette: spins through options in the HUD, then calls done(index).
 // --------------------------------------------------------------------
-BP.Events = {
-  pass: function (slot, tile, cont) {
-    if (tile === BP.Board.starTile) this.starOffer(slot, cont);
-    else if (BP.Board.kindAt(tile) === "shop") this.shopOffer(slot, cont);
-    else cont();
-  },
-
-  starOffer: function (slot, cont) {
-    var price = BP.CFG.STAR_PRICE, lab = BP.Game.label(slot);
-    if (slot.coins < price) {
-      BP.UI.sayAll("star_short", [lab, price], "#ffb060");
-      BP.Sched.after(900, cont);
-      return;
-    }
-    BP.Menu.open(slot, {
-      title: ["menu_star", [price]], opts: [{ label: ["opt_buy"], v: true }, { label: ["opt_skip"], v: false }],
-      cpu: function () { return BP.AI.buyStar(slot); },
-      onPick: function (yes) {
-        if (!yes) { BP.Sched.after(300, cont); return; }
-        BP.Game.addCoins(slot, -price);
-        slot.stars++;
-        BP.UI.sayAll("star_got", [lab, slot.stars], "#ffe066");
-        BP.UI.bigAll("star_got_big", [lab]);
-        BP.Sched.after(1400, function () {
-          BP.Board.placeStar();
-          BP.UI.sayAll("star_moved", [], "#ffe680");
-          BP.Sched.after(1200, cont);
-        });
-      }
-    });
-  },
-
-  shopOffer: function (slot, cont) {
-    var lab = BP.Game.label(slot);
-    if (slot.items.length >= BP.CFG.MAX_ITEMS) { if (!slot.cpu) BP.UI.chat(slot.pid, BP.t(slot.pid, "shop_full"), "#ffb060"); cont(); return; }
-    var can = BP.ITEMS.filter(function (it) { return it.price <= slot.coins; });
-    if (!can.length) { if (!slot.cpu) BP.UI.chat(slot.pid, BP.t(slot.pid, "shop_poor"), "#ffb060"); cont(); return; }
-    var opts = can.map(function (it) {
-      return { v: it.key, label: function (lang) { return BP.itemName(lang, it.key) + " " + it.price + BP.tl(lang, "coin_unit"); } };
-    });
-    opts.push({ label: ["opt_leave"], v: null });
-    BP.Menu.open(slot, {
-      title: ["menu_shop", [slot.coins]], opts: opts, def: opts.length - 1,
-      cpu: function () { return BP.AI.shop(slot, can); },
-      onPick: function (k) {
-        if (k) {
-          var it = BP.Items.def(k);
-          if (slot.coins >= it.price && BP.Items.give(slot, k)) {
-            BP.Game.addCoins(slot, -it.price);
-            BP.UI.sayAll("shop_bought", [lab, BP.Items.nameFn(k)], "#80e0ff");
-          }
-        }
-        BP.Sched.after(400, cont);
-      }
-    });
-  },
-
-  land: function (slot, kind, done) {
-    var G = BP.G, mult = BP.Game.isLastTurns() ? 2 : 1, lab = BP.Game.label(slot), n;
-    G.sub = ["sub_landed", [function (l) { return BP.tileName(l, kind); }, function (l) { return BP.tileDesc(l, kind); }]];
-    if (kind === "blue" || kind === "start") {
-      n = BP.Game.addCoins(slot, BP.CFG.BLUE_COINS * mult);
-      BP.UI.sayAll("ev_blue", [lab, n], "#80b0ff");
-      BP.Game.bigTo(slot, "coins_plus", [n]);
-      done();
-    } else if (kind === "red") {
-      n = -BP.Game.addCoins(slot, -BP.CFG.RED_COINS * mult);
-      BP.UI.sayAll("ev_red", [lab, n], "#ff8080");
-      BP.Game.bigTo(slot, "coins_minus", [n]);
-      done();
-    } else if (kind === "item") {
-      var key = BP.Items.random();
-      if (BP.Items.give(slot, key)) BP.UI.sayAll("ev_item", [lab, BP.Items.nameFn(key)], "#ffe066");
-      else { n = BP.Game.addCoins(slot, 3); BP.UI.sayAll("ev_item_full", [lab, n], "#ffe066"); }
-      done();
-    } else if (kind === "happen") {
-      slot.happenCount++;
-      this.happen(slot, done);
-    } else if (kind === "demon") {
-      this.demon(slot, done);
-    } else {
-      done();
-    }
-  },
-
-  happen: function (slot, done) {
-    var lab = BP.Game.label(slot), e = BP.pick(["breeze", "star", "swap", "gift", "warp"]);
-    BP.UI.bigAll("hp_title", []);
-    BP.Sched.after(1200, function () {
-      var S = BP.G.slots, i;
-      if (e === "breeze") {
-        for (i = 0; i < S.length; i++) BP.Game.addCoins(S[i], 3);
-        BP.UI.sayAll("hp_breeze", [], "#80ff80");
-      } else if (e === "star") {
-        BP.Board.placeStar();
-        BP.UI.sayAll("hp_star", [], "#80ff80");
-        BP.Cam.focusTile(BP.Board.starTile, 22);
-        BP.Sched.after(1600, function () { BP.Cam.focusTurn(slot); });
-      } else if (e === "swap") {
-        var other = BP.pick(S.filter(function (s) { return s !== slot; }));
-        var t = slot.tile; slot.tile = other.tile; other.tile = t;
-        BP.Game.placePiece(slot); BP.Game.placePiece(other);
-        BP.UI.sayAll("hp_swap", [lab, BP.Game.label(other)], "#80ff80");
-        BP.Cam.focusTurn(slot);
-      } else if (e === "gift") {
-        var n = BP.Game.addCoins(slot, 6);
-        BP.UI.sayAll("hp_gift", [lab, n], "#80ff80");
-      } else {
-        var pool = [];
-        for (i = 0; i < BP.Board.tiles.length; i++) if (i !== BP.Board.starTile && i !== slot.tile) pool.push(i);
-        slot.tile = BP.pick(pool);
-        BP.Game.placePiece(slot);
-        BP.UI.sayAll("hp_warp", [lab], "#80ff80");
-        BP.Cam.focusTurn(slot);
-      }
+BP.Roulette = {
+  spin: function (titleKey, labels, done, pickIdx) {
+    var G = BP.G, k = 0, frames = Math.max(8, Math.floor(BP.CFG.ROULETTE_MS / 120));
+    var res = (pickIdx === undefined || pickIdx === null) ? BP.rand(0, labels.length - 1) : pickIdx;
+    BP.Game.mark();
+    var frame = function () {
+      var cur = k < frames - 1 ? (k % labels.length) : res;
+      G.sub = ["roulette", [function (l) { return BP.tl(l, titleKey); }, labels[cur]]];
+      k++;
+      if (k < frames) { BP.Sched.after(120, frame); return; }
       BP.Game.mark();
-      BP.Sched.after(e === "star" ? 2600 : 1500, done);
-    });
-  },
-
-  demon: function (slot, done) {
-    var lab = BP.Game.label(slot);
-    var e = BP.pick(["tax", "tax", "share", "share", "star", "mercy"]);
-    BP.UI.bigAll("dm_title", []);
-    BP.Sched.after(1400, function () {
-      var n;
-      if (e === "tax") {
-        n = -BP.Game.addCoins(slot, -10);
-        BP.UI.sayAll("dm_tax", [lab, n], "#d080ff");
-      } else if (e === "share") {
-        var others = BP.G.slots.filter(function (s) { return s !== slot; }), total = 0;
-        for (var i = 0; i < others.length; i++) {
-          var give = Math.min(3, slot.coins);
-          BP.Game.addCoins(slot, -give); BP.Game.addCoins(others[i], give); total += give;
-        }
-        BP.UI.sayAll("dm_share", [lab, total], "#d080ff");
-      } else if (e === "star") {
-        if (slot.stars > 0 && Math.random() < 0.5) {
-          slot.stars--;
-          BP.UI.sayAll("dm_star", [lab], "#d080ff");
-        } else {
-          n = -BP.Game.addCoins(slot, -15);
-          BP.UI.sayAll("dm_tax", [lab, n], "#d080ff");
-        }
-      } else {
-        n = BP.Game.addCoins(slot, 5);
-        BP.UI.sayAll("dm_mercy", [lab, n], "#d080ff");
-      }
-      BP.Game.mark();
-      BP.Sched.after(1500, done);
-    });
+      BP.Sched.after(500, function () { done(res); });
+    };
+    frame();
   }
 };
 
 // --------------------------------------------------------------------
-// Mini games (registry: 20 will live here). After every full round.
+// Mini games (registry). After every full round, and on VS tiles.
 // game: { key, start(st), tick(st), input(st, slot, alt), lower(st, lang, mine) }
 // --------------------------------------------------------------------
 BP.MG = {
@@ -597,16 +572,16 @@ BP.MG = {
   register: function (g, inPool) { this.games[g.key] = g; if (inPool) this.pool.push(g.key); },
   nameFn: function (key) { return function (lang) { return BP.tl(lang, "mg_" + key); }; },
 
-  run: function (done) {
+  // opt.pot (VS): winner(s) take the pot instead of the normal payout
+  run: function (done, opt) {
     var G = BP.G;
     G.phase = "minigame";
-    G.active = -1;
     G.moveLeft = 0;
     BP.Game.mark();
     var key = this.pool.length ? BP.pick(this.pool) : "bonus";
-    this.cur = { g: this.games[key], key: key, st: { t0: BP.now }, done: done, over: false };
+    this.cur = { g: this.games[key], key: key, st: { t0: BP.now }, done: done, over: false, pot: opt && opt.pot };
     G.status = ["st_minigame", [this.nameFn(key)]];
-    BP.UI.bigAll("mg_banner", [this.nameFn(key)]);
+    BP.UI.bigAll(opt && opt.pot ? "vs_banner" : "mg_banner", [this.nameFn(key)]);
     BP.UI.sayAll("mg_rules_" + key, [], "#aaddff");
     var cur = this.cur;
     BP.Sched.after(2500, function () {
@@ -614,20 +589,26 @@ BP.MG = {
       try { cur.g.start(cur.st); } catch (e) { BP.err("mg.start", e); BP.MG.finish([5, 5, 5, 5], true); }
     });
   },
-  // gains[slotIdx] = coins won. noWins = do not count as minigame wins.
   finish: function (gains, noWins) {
     var cur = this.cur;
     if (!cur || cur.over) return;
     cur.over = true;
     var S = BP.G.slots, best = 0, i;
+    for (i = 0; i < S.length; i++) best = Math.max(best, gains[i] || 0);
+    if (cur.pot) {
+      var winners = S.filter(function (s, k) { return best > 0 && (gains[k] || 0) === best; });
+      if (!winners.length) winners = S.slice();
+      var share = Math.floor(cur.pot / winners.length);
+      gains = S.map(function (s) { return winners.indexOf(s) >= 0 ? share : 0; });
+      BP.UI.sayAll("vs_result", [function (l) { return winners.map(function (w) { return BP.Game.label(w)(l); }).join(" / "); }, share], "#ffa040");
+    }
     for (i = 0; i < S.length; i++) {
       var g = gains[i] || 0;
-      if (g > best) best = g;
       BP.Game.addCoins(S[i], g);
       BP.UI.sayAll("mg_gain", [BP.Game.label(S[i]), g], BP.SLOT_COLORS[i]);
     }
     if (!noWins && best > 0) {
-      for (i = 0; i < S.length; i++) if ((gains[i] || 0) === best) {
+      for (i = 0; i < S.length; i++) if ((gains[i] || 0) === Math.max.apply(null, gains)) {
         S[i].mgWins++;
         BP.UI.bigAll("mg_winner", [BP.Game.label(S[i])]);
       }
@@ -655,7 +636,6 @@ BP.MG = {
     if (c.g.lower) { try { return c.g.lower(c.st, lang, mine); } catch (e) { BP.err("mg.lower", e); } }
     return BP.tl(lang, "mg_rules_" + c.key);
   },
-  // rank-based payout table (ties share the better rank)
   payout: function (scores, table) {
     var gains = [];
     for (var i = 0; i < scores.length; i++) {
@@ -674,14 +654,9 @@ BP.MG.register({
     st.count = [0, 0, 0, 0];
     st.target = BP.G.slots.map(function (s) { return s.cpu ? BP.AI.rushTarget() : 0; });
     st.phase = "ready";
-    [3, 2, 1].forEach(function (n, k) {
-      BP.Sched.after(k * 900, function () { BP.UI.bigAll("count_n", [n]); });
-    });
+    [3, 2, 1].forEach(function (n, k) { BP.Sched.after(k * 900, function () { BP.UI.bigAll("count_n", [n]); }); });
     BP.Sched.after(2700, function () { st.phase = "go"; st.goT = BP.now; BP.UI.bigAll("count_go", []); });
-    BP.Sched.after(2700 + 6000, function () {
-      st.phase = "end";
-      BP.MG.finish(BP.MG.payout(st.count, [10, 5, 2, 0]));
-    });
+    BP.Sched.after(2700 + 6000, function () { st.phase = "end"; BP.MG.finish(BP.MG.payout(st.count, [10, 5, 2, 0])); });
   },
   tick: function (st) {
     if (st.phase !== "go") return;
@@ -695,7 +670,7 @@ BP.MG.register({
     for (var i = 0; i < BP.G.slots.length; i++) parts.push("P" + (i + 1) + ":" + st.count[i]);
     return BP.tl(lang, "time_left", [left]) + "  " + parts.join("  ");
   }
-});
+}, true);
 
 // Lucky Box: pick one of 4 boxes; coins hidden inside.
 BP.MG.register({
@@ -723,21 +698,25 @@ BP.MG.register({
       });
     });
   },
-  lower: function (st, lang) {
-    return BP.tl(lang, "box_wait", [Object.keys(st.picks || {}).length, BP.G.slots.length]);
-  }
-});
+  lower: function (st, lang) { return BP.tl(lang, "box_wait", [Object.keys(st.picks || {}).length, BP.G.slots.length]); }
+}, true);
 
 // Coin Bonus: fallback, everybody gets 5.
 BP.MG.register({
   key: "bonus",
   start: function () { BP.Sched.after(500, function () { BP.MG.finish([5, 5, 5, 5], true); }); }
-});
-BP.MG.pool = ["rush", "boxes"];
+}, false);
 
 // --------------------------------------------------------------------
-// Results: bonus stars, ranking, winner podium.
+// Results: 2-3 random bonus stars out of 5, ranking, winner podium.
 // --------------------------------------------------------------------
+BP.BONUS = [
+  ["bonus_mg", function (s) { return s.mgWins; }],
+  ["bonus_coin", function (s) { return s.maxCoins; }],
+  ["bonus_happen", function (s) { return s.happenCount; }],
+  ["bonus_item", function (s) { return s.itemsUsed; }],
+  ["bonus_travel", function (s) { return s.traveled; }]
+];
 BP.Results = {
   run: function () {
     var G = BP.G;
@@ -751,15 +730,12 @@ BP.Results = {
     BP.Game.mark();
     BP.UI.bigAll("res_banner", []);
     BP.UI.sayAll("res_banner", [], "#ffd94a");
+    var picks = BP.shuffle(BP.BONUS).slice(0, BP.rand(2, 3));
+    BP.UI.sayAll("bonus_count", [picks.length], "#ffe680");
     var t = 2500;
-    var bonus = [
-      ["bonus_mg", function (s) { return s.mgWins; }],
-      ["bonus_coin", function (s) { return s.maxCoins; }],
-      ["bonus_happen", function (s) { return s.happenCount; }]
-    ];
-    bonus.forEach(function (b) {
+    picks.forEach(function (b) {
       BP.Sched.after(t, function () { BP.Results.giveBonus(b[0], b[1]); });
-      t += 2500;
+      t += 2600;
     });
     BP.Sched.after(t, function () {
       var rk = BP.Game.ranking();
@@ -775,13 +751,15 @@ BP.Results = {
   },
   giveBonus: function (key, fn) {
     var S = BP.G.slots, best = 0, i;
+    var nm = function (l) { return BP.tl(l, key); };
+    BP.UI.bigAll("bonus_big", [nm]);
+    BP.UI.sayAll("bonus_desc", [nm, function (l) { return BP.tl(l, key + "_d"); }], "#ffe680");
     for (i = 0; i < S.length; i++) best = Math.max(best, fn(S[i]));
-    if (best <= 0) { BP.UI.sayAll("bonus_none", [function (l) { return BP.tl(l, key); }], "#ffe680"); return; }
+    if (best <= 0) { BP.UI.sayAll("bonus_none", [nm], "#ffe680"); return; }
     for (i = 0; i < S.length; i++) if (fn(S[i]) === best) {
       S[i].stars++;
-      BP.UI.sayAll("bonus_star", [function (l) { return BP.tl(l, key); }, BP.Game.label(S[i])], "#ffe680");
+      BP.UI.sayAll("bonus_star", [nm, BP.Game.label(S[i])], "#ffe680");
     }
-    BP.UI.bigAll("bonus_big", [function (l) { return BP.tl(l, key); }]);
   },
   crown: function (rk) {
     var O = BP.Board.O, p = BP.Board.stage.podium, px = O[0] + p[0], pz = O[2] + p[1], cells = [];
@@ -792,7 +770,7 @@ BP.Results = {
     winners.forEach(function (r, i) {
       BP.Mesh.movePiece(BP.Game.pieceKey(r.slot), [px + 0.5 + spots[i][0], O[1] + 3.05, pz + 0.5 + spots[i][1]]);
     });
-    BP.Cam.focus(px + 0.5, pz + 0.5, 16);
+    BP.Cam.focus(px + 0.5, pz + 0.5, BP.CFG.CAM_MIN_H, 3);
     var names = function (l) { return winners.map(function (r) { return BP.Game.label(r.slot)(l); }).join(" / "); };
     BP.UI.bigAll("res_winner", [names]);
     BP.UI.sayAll("res_winner", [names], "#ffd94a");
@@ -802,18 +780,48 @@ BP.Results = {
 };
 
 // --------------------------------------------------------------------
-// Flow: lobby -> game -> rounds -> mini game -> results -> lobby
+// Flow: lobby -> vote -> build -> rounds -> mini game -> results -> lobby
 // --------------------------------------------------------------------
 BP.Flow = {
   fallT: 0,
 
-  start: function (pid) {
-    var G = BP.G, L = BP.Lobby;
+  // START pressed in the lobby: open the stage vote.
+  openVote: function (pid) {
+    var G = BP.G;
     if (G.phase !== "lobby") return;
-    if (!BP.Board.ready || !L.built || BP.World.busy()) {
+    if (!BP.Lobby.built || BP.World.busy()) {
       if (pid !== undefined && pid !== null) BP.UI.chat(pid, BP.t(pid, "still_building"), "#ffb060");
       return;
     }
+    G.phase = "vote";
+    G.voteEnd = BP.now + BP.CFG.VOTE_MS;
+    BP.UI.bigAll("vote_open", [Math.round(BP.CFG.VOTE_MS / 1000)]);
+    BP.UI.sayAll("vote_open_info", [], "#aaddff");
+  },
+  tallyVote: function () {
+    var counts = {}, best = [], max = 0, k;
+    var hum = BP.Lobby.activeHumans();
+    hum.forEach(function (p) { var v = BP.Lobby.votes[p]; if (v) counts[v] = (counts[v] || 0) + 1; });
+    for (k in counts) { if (counts[k] > max) { max = counts[k]; best = [k]; } else if (counts[k] === max) best.push(k); }
+    var key = best.length ? BP.pick(best) : BP.pick(BP.STAGE_ORDER);
+    BP.UI.sayAll(max ? "vote_result" : "vote_random", [function (l) { return BP.tl(l, "stage_" + key); }, max], "#ffe066");
+    BP.UI.bigAll("stage_banner", [function (l) { return BP.tl(l, "stage_" + key); }]);
+    this.prepare(key);
+  },
+  // generate + build the chosen board, then start
+  prepare: function (key) {
+    var G = BP.G;
+    G.phase = "building";
+    G.stageKey = key;
+    BP.Board.clearStars();
+    BP.Board.generate(key);
+    BP.Board.build(function () { BP.Flow.start(); });
+    BP.Game.mark();
+  },
+
+  start: function () {
+    var G = BP.G, L = BP.Lobby;
+    if (G.phase !== "building") return;
     var hum = L.activeHumans(), used = {}, i;
     for (i = 0; i < hum.length; i++) {
       var k = L.picks[hum[i]];
@@ -833,24 +841,28 @@ BP.Flow = {
       used[ch] = true;
       G.slots.push({
         idx: i, pid: human ? hum[i] : null, cpu: !human, char: ch,
-        coins: BP.CFG.START_COINS, stars: 0, items: [], tile: 0,
-        mgWins: 0, maxCoins: BP.CFG.START_COINS, happenCount: 0
+        coins: BP.CFG.START_COINS, stars: 0, items: [], tile: BP.Board.startTile,
+        mgWins: 0, maxCoins: BP.CFG.START_COINS, happenCount: 0, itemsUsed: 0, traveled: 0,
+        halfShop: false, cursed: false, reverse: false
       });
     }
     G.maxTurns = L.turns;
-    G.turn = 1; G.cur = 0; G.active = -1; G.moveLeft = 0; G.sub = null;
+    G.turn = 1; G.cur = 0; G.active = -1; G.moveLeft = 0; G.sub = null; G.st = {};
     G.order = BP.shuffle([0, 1, 2, 3]);
     G.phase = "play";
     BP.Game.mark();
     for (i = 0; i < G.slots.length; i++) {
       var s = G.slots[i];
-      BP.Mesh.piece(BP.Game.pieceKey(s), BP.charDef(s.char), BP.Board.slotPos(0, i), null, "piece");
+      BP.Mesh.piece(BP.Game.pieceKey(s), BP.charDef(s.char), BP.Board.slotPos(s.tile, i), null, "piece");
     }
-    BP.Board.placeStar();
+    BP.Board.drawDoors();
+    BP.gim("setup");
+    BP.Board.placeStars();
     BP.Cam.focusTurn(G.slots[G.order[0]]);
     G.status = ["st_intro", []];
-    BP.UI.bigAll("game_start", [G.maxTurns]);
-    BP.UI.sayAll("game_start", [G.maxTurns], "#ffd94a");
+    BP.UI.bigAll("game_start", [function (l) { return BP.tl(l, "stage_" + G.stageKey); }, G.maxTurns]);
+    BP.UI.sayAll("game_start", [function (l) { return BP.tl(l, "stage_" + G.stageKey); }, G.maxTurns], "#ffd94a");
+    BP.UI.sayAll("gimmick_" + G.stageKey, [], "#aaddff");
     for (i = 0; i < G.order.length; i++) {
       BP.UI.sayAll("order_line", [i + 1, BP.Game.label(G.slots[G.order[i]])], BP.SLOT_COLORS[G.order[i]]);
     }
@@ -861,6 +873,7 @@ BP.Flow = {
     var G = BP.G;
     if (G.phase !== "play") return;
     G.cur = 0;
+    G.active = -1;
     BP.Game.mark();
     G.status = ["st_turn", [G.turn, G.maxTurns]];
     BP.UI.bigAll("turn_banner", [G.turn, G.maxTurns]);
@@ -872,7 +885,11 @@ BP.Flow = {
       });
       delay = 3600;
     }
-    BP.Sched.after(delay, function () { BP.Flow.turnOf(); });
+    BP.Sched.after(delay, function () {
+      BP.Game.mark();
+      if (BP.Board.stage.gimmick && BP.Board.stage.gimmick.roundStart) BP.gim("roundStart", function () { BP.Flow.turnOf(); });
+      else BP.Flow.turnOf();
+    });
   },
 
   turnOf: function () {
@@ -886,7 +903,9 @@ BP.Flow = {
     BP.Cam.focusTurn(slot);
     G.status = ["st_rolling", [BP.Game.label(slot)]];
     BP.UI.sayAll("turn_of", [BP.Game.label(slot)], BP.SLOT_COLORS[slot.idx]);
-    BP.Dice.begin(slot, function (total) { BP.Flow.move(slot, total); });
+    var go = function () { BP.Game.mark(); BP.Dice.begin(slot, function (total) { BP.Flow.move(slot, total); }); };
+    if (BP.Board.stage.gimmick && BP.Board.stage.gimmick.turnStart) BP.gim("turnStart", slot, go);
+    else go();
   },
 
   move: function (slot, total) {
@@ -895,9 +914,9 @@ BP.Flow = {
   },
 
   land: function (slot) {
-    var G = BP.G;
-    G.moveLeft = 0;
-    BP.Events.land(slot, BP.Board.kindAt(slot.tile), function () {
+    BP.G.moveLeft = 0;
+    slot.reverse = false;
+    BP.Events.land(slot, function () {
       BP.Sched.after(1200, function () { BP.Flow.endTurn(); });
     });
   },
@@ -914,10 +933,16 @@ BP.Flow = {
 
   endRound: function () {
     var G = BP.G;
-    G.turn++;
     G.sub = null;
-    if (G.turn > G.maxTurns) { BP.Results.run(); return; }
-    BP.Flow.round();
+    G.active = -1;
+    BP.Game.mark();
+    var next = function () {
+      G.turn++;
+      if (G.turn > G.maxTurns) { BP.Results.run(); return; }
+      BP.Flow.round();
+    };
+    if (BP.Board.stage.gimmick && BP.Board.stage.gimmick.roundEnd) BP.gim("roundEnd", G.turn, next);
+    else next();
   },
 
   // Back to the lobby: delete every mesh/entity, reset state.
@@ -927,10 +952,13 @@ BP.Flow = {
     BP.Menu.clear();
     BP.Dice.reset();
     BP.MG.cur = null;
-    BP.Board.unstar();
+    if (BP.Board.stage) BP.gim("cleanup");
+    BP.Board.clearStars();
+    BP.Board.traps = {};
     BP.Cam.reset();
     BP.Mesh.removeAll();
-    G.phase = "lobby"; G.slots = []; G.order = []; G.active = -1; G.status = null; G.sub = null; G.moveLeft = 0;
+    G.phase = "lobby"; G.slots = []; G.order = []; G.active = -1; G.status = null; G.sub = null; G.moveLeft = 0; G.st = {};
+    BP.Lobby.votes = {};
     var ps = BP.online(), p = BP.Lobby.spawnPos();
     for (var i = 0; i < ps.length; i++) BP.call("setPosition", ps[i], p[0], p[1], p[2]);
     BP.UI.sayAll("back_lobby", [], "#aaddff");
@@ -949,15 +977,21 @@ BP.Flow = {
 
   tick: function () {
     var G = BP.G;
+    if (G.phase === "vote") {
+      var hum = BP.Lobby.activeHumans(), all = hum.length > 0 && hum.every(function (p) { return BP.Lobby.votes[p]; });
+      if (BP.now >= G.voteEnd || all) this.tallyVote();
+    }
     // watchdog: never let the board freeze
-    if ((G.phase === "play" || G.phase === "minigame") && BP.now - G.progressT > BP.CFG.WATCHDOG_MS) {
+    if ((G.phase === "play" || G.phase === "minigame" || G.phase === "building") && BP.now - G.progressT > BP.CFG.WATCHDOG_MS) {
       BP.err("watchdog", "no progress in phase " + G.phase + ", forcing next step");
-      BP.Sched.clear(); BP.Menu.clear(); BP.Dice.reset();
       BP.Game.mark();
+      if (G.phase === "building") { if (!BP.World.busy()) this.start(); return; }
+      BP.Sched.clear(); BP.Menu.clear(); BP.Dice.reset();
       if (G.phase === "minigame") { BP.MG.cur = null; G.phase = "play"; this.endRound(); }
       else {
         var act = BP.Game.activeSlot();
         if (act) BP.Game.placePiece(act);
+        G.cur = Math.max(G.cur, 0);
         this.endTurn();
       }
     }
@@ -969,7 +1003,7 @@ BP.Flow = {
     for (var i = 0; i < ps.length; i++) {
       var pos = BP.call("getPosition", ps[i]);
       if (!pos) continue;
-      if (G.phase === "lobby") {
+      if (!BP.Game.inGame()) {
         if (BP.Lobby.built && BP.Lobby.order.indexOf(ps[i]) >= 0 && pos[1] < BP.Lobby.L[1] - 6) {
           var sp = BP.Lobby.spawnPos();
           BP.call("setPosition", ps[i], sp[0], sp[1], sp[2]);

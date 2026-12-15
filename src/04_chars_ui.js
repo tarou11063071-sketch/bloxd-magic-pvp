@@ -70,10 +70,18 @@ BP.UI = {
   render: function (pid) {
     var G = BP.G, lang = BP.langOf(pid);
     var right = [], up = "", low = "";
-    if (G.phase === "lobby" || G.phase === "boot") {
+    if (!BP.Game.inGame()) {
       BP.Lobby.renderHud(pid, lang, right);
-      up = BP.tl(lang, "lobby_upper");
-      low = BP.Lobby.built ? BP.tl(lang, "lobby_lower") : BP.tl(lang, "building");
+      if (G.phase === "vote") {
+        up = BP.tl(lang, "vote_upper", [Math.max(0, Math.ceil((G.voteEnd - BP.now) / 1000))]);
+        low = BP.tl(lang, "vote_lower");
+      } else if (G.phase === "building") {
+        up = BP.tl(lang, "stage_building", [function (l) { return BP.tl(l, "stage_" + G.stageKey); }]);
+        low = BP.tl(lang, "building");
+      } else {
+        up = BP.tl(lang, "lobby_upper");
+        low = BP.Lobby.built ? BP.tl(lang, "lobby_lower") : BP.tl(lang, "building");
+      }
     } else {
       this.renderGame(pid, lang, right);
       var mine = BP.Game.slotOfPid(pid);
@@ -99,7 +107,7 @@ BP.UI = {
 
   renderGame: function (pid, lang, out) {
     var G = BP.G;
-    this.line(out, "BLOXD PARTY\n", "#ffd94a", true);
+    this.line(out, "BLOXD PARTY - " + BP.tl(lang, "stage_" + G.stageKey) + "\n", "#ffd94a", true);
     var turnTxt = "TURN " + Math.min(G.turn, G.maxTurns) + "/" + G.maxTurns;
     if (BP.Game.isLastTurns()) turnTxt += "  " + BP.tl(lang, "last_turns_tag");
     this.line(out, turnTxt + "\n", BP.Game.isLastTurns() ? "#ff8060" : "white", true);
@@ -119,11 +127,12 @@ BP.UI = {
     if (act && G.phase === "play") {
       this.line(out, BP.tl(lang, "hud_now", [BP.charName(lang, act.char)]) + "\n", BP.SLOT_COLORS[act.idx]);
       if (G.moveLeft > 0) this.line(out, BP.tl(lang, "hud_move", [G.moveLeft]) + "\n", "#ffe066", true);
-      var tk = BP.Board.kindAt(act.tile);
+      var tk = BP.Board.kindAt(act.tile) || "blue";
       this.line(out, BP.tl(lang, "hud_tile", [BP.tileName(lang, tk), BP.tileDesc(lang, tk)]) + "\n", BP.TILES[tk].color);
     }
-    var st = BP.Board.starTile >= 0 && act ? BP.Board.dist(act.tile, BP.Board.starTile) : -1;
-    if (st >= 0) this.line(out, BP.tl(lang, "hud_star_dist", [st]) + "\n", "#ffe680");
+    if (act) this.line(out, BP.tl(lang, "hud_star_dist", [BP.Board.starDist(act.tile), BP.Game.starPrice()]) + "\n", "#ffe680");
+    var gl = BP.gim("hud", lang) || [];
+    for (var g = 0; g < gl.length; g++) this.line(out, gl[g] + "\n", "#aaddff");
   }
 };
 
@@ -210,14 +219,15 @@ BP.Lobby = {
   peds: [],        // { x, y, z, act }
   picks: {},       // pid -> char key
   order: [],       // join order of pids (first 4 become players)
+  votes: {},       // pid -> stage key
   turns: 10,
 
   setup: function (O) {
     this.L = [O[0] - 30, O[1], O[2]];
     this.turns = BP.CFG.DEFAULT_TURNS;
     var L = this.L, y = L[1], cells = [], i, x, z;
-    for (x = 0; x <= 22; x++) for (z = 0; z <= 14; z++) {
-      var edge = x === 0 || z === 0 || x === 22 || z === 14;
+    for (x = 0; x <= 22; x++) for (z = 0; z <= 18; z++) {
+      var edge = x === 0 || z === 0 || x === 22 || z === 18;
       cells.push([L[0] + x, y - 1, L[2] + z, edge ? "SMOOTH" : "GRASS"]);
       if (edge) { cells.push([L[0] + x, y, L[2] + z, "GLASS"]); cells.push([L[0] + x, y + 1, L[2] + z, "GLASS"]); }
     }
@@ -230,10 +240,14 @@ BP.Lobby = {
     }
     this.addPed(cells, L[0] + 12, L[2] + 11, "CYAN", { t: "lang" });
     for (i = 0; i < 3; i++) this.addPed(cells, L[0] + 16 + i, L[2] + 11, "GREEN", { t: "start" });
+    for (i = 0; i < BP.STAGE_ORDER.length; i++) {
+      var sk = BP.STAGE_ORDER[i];
+      this.addPed(cells, L[0] + 3 + i * 3, L[2] + 15, BP.STAGES[sk].color, { t: "stage", key: sk });
+    }
     // preview pads for up to 4 players
     for (i = 0; i < 4; i++) cells.push([L[0] + 5 + i * 4, y - 1, L[2] + 7, ["RED", "BLUE", "GREEN", "YELLOW"][i]]);
     var self = this;
-    BP.World.enqueue(cells, function () { self.built = true; self.welcomeAll(); });
+    BP.World.buildLayer("lobby", cells, function () { self.built = true; self.welcomeAll(); });
   },
   addPed: function (cells, x, z, block, act) {
     var y = this.L[1];
@@ -261,6 +275,7 @@ BP.Lobby = {
   },
   leave: function (pid) {
     delete this.picks[pid];
+    delete this.votes[pid];
     var i = this.order.indexOf(pid);
     if (i >= 0) this.order.splice(i, 1);
     BP.Mesh.removeByOwner(pid);
@@ -277,7 +292,7 @@ BP.Lobby = {
     return null;
   },
   pick: function (pid, key) {
-    if (BP.G.phase !== "lobby") return;
+    if (BP.G.phase !== "lobby" && BP.G.phase !== "vote") return;
     var def = BP.charDef(key);
     if (!def) { BP.UI.chat(pid, BP.t(pid, "char_unknown"), "#ff8080"); return; }
     var who = this.takenBy(key);
@@ -286,7 +301,19 @@ BP.Lobby = {
     BP.UI.chat(pid, BP.t(pid, "char_picked", [function (l) { return BP.charName(l, key); }]), "#80ff80");
     this.refreshPreviews();
   },
+  vote: function (pid, key) {
+    if (BP.G.phase !== "lobby" && BP.G.phase !== "vote") return;
+    if (!BP.STAGES[key]) { BP.UI.chat(pid, BP.t(pid, "vote_unknown"), "#ff8080"); return; }
+    this.votes[pid] = key;
+    BP.UI.sayAll("vote_cast", [BP.playerName(pid), function (l) { return BP.tl(l, "stage_" + key); }], "#ffe066");
+  },
+  voteCount: function (key) {
+    var n = 0, hum = this.activeHumans();
+    for (var i = 0; i < hum.length; i++) if (this.votes[hum[i]] === key) n++;
+    return n;
+  },
   setTurns: function (pid, n) {
+    if (BP.G.phase !== "lobby") return;
     if (BP.CFG.TURN_OPTIONS.indexOf(n) < 0) return;
     this.turns = n;
     BP.UI.sayAll("turns_set", [n], "#ffe066");
@@ -297,7 +324,7 @@ BP.Lobby = {
   },
   // Preview mobs on the pads (managed by Mesh, tag "prev").
   refreshPreviews: function () {
-    if (!this.built || BP.G.phase !== "lobby") return;
+    if (!this.built || BP.Game.inGame()) return;
     var hum = this.activeHumans(), want = {};
     for (var i = 0; i < hum.length; i++) {
       var key = this.picks[hum[i]];
@@ -321,7 +348,8 @@ BP.Lobby = {
       if (a.t === "char") this.pick(pid, a.key);
       else if (a.t === "turns") this.setTurns(pid, a.n);
       else if (a.t === "lang") this.toggleLang(pid);
-      else if (a.t === "start") BP.Flow.start(pid);
+      else if (a.t === "start") BP.Flow.openVote(pid);
+      else if (a.t === "stage") this.vote(pid, a.key);
       return true;
     }
     return false;
@@ -336,6 +364,12 @@ BP.Lobby = {
       var c = BP.CHARS[i], who = this.takenBy(c.key);
       var tag = who === null ? "" : (String(who) === String(pid) ? " <" + BP.tl(lang, "you") + ">" : " <" + BP.playerName(who) + ">");
       U.line(out, " " + (i + 1) + ". " + BP.charName(lang, c.key) + " [" + BP.tl(lang, "blk_" + c.block) + "]" + tag + "\n", c.color);
+    }
+    U.line(out, "--------------------\n", "#888888");
+    U.line(out, BP.tl(lang, "lobby_stages") + "\n", "#aaddff");
+    for (var s2 = 0; s2 < BP.STAGE_ORDER.length; s2++) {
+      var sk = BP.STAGE_ORDER[s2], mine = this.votes[pid] === sk ? " <" + BP.tl(lang, "you") + ">" : "";
+      U.line(out, " " + (s2 + 1) + ". " + BP.tl(lang, "stage_" + sk) + " [" + BP.tl(lang, "blk_" + BP.STAGES[sk].color) + "] " + BP.tl(lang, "votes_n", [this.voteCount(sk)]) + mine + "\n", "white");
     }
     U.line(out, "--------------------\n", "#888888");
     U.line(out, BP.tl(lang, "lobby_turns", [this.turns]) + "\n", "#ffe066");

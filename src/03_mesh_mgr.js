@@ -56,6 +56,7 @@ BP.Sched = {
 
 // --- world blocks -------------------------------------------------------
 BP.World = {
+  base: {},       // "x,y,z" -> logical key of static world cells we built (board, lobby)
   resolved: {},   // logical key -> working block name
   bad: {},        // block name -> true when it failed
   validator: null,
@@ -113,6 +114,32 @@ BP.World = {
     this.jobs.push({ cells: cells, i: 0, defer: [], passes: 0, onDone: onDone });
   },
   busy: function () { return this.jobs.length > 0; },
+  // Replace the static cells of a "layer" (lobby, board) with a new set.
+  // Only differences are written; removed cells become air.
+  layers: {},
+  buildLayer: function (name, cells, onDone) {
+    var old = this.layers[name] || {}, nw = {}, work = [], i, id;
+    for (i = 0; i < cells.length; i++) {
+      var c = cells[i];
+      id = c[0] + "," + c[1] + "," + c[2];
+      nw[id] = c;
+    }
+    for (id in nw) {
+      if (!old[id] || old[id][3] !== nw[id][3]) work.push(nw[id]);
+      this.base[id] = nw[id][3];
+    }
+    for (id in old) if (!nw[id]) { work.push([old[id][0], old[id][1], old[id][2], "AIR"]); delete this.base[id]; }
+    this.layers[name] = nw;
+    this.enqueue(work, onDone);
+    return work.length;
+  },
+  // change one static cell of a layer (tile repaint, tide, door)
+  setBase: function (name, x, y, z, key) {
+    var id = x + "," + y + "," + z, L = this.layers[name] || (this.layers[name] = {});
+    if (key === "AIR") { delete L[id]; delete this.base[id]; } else { L[id] = [x, y, z, key]; this.base[id] = key; }
+    for (var k in BP.Mesh.blocks) if (BP.Mesh.blocks[k][id]) return; // a mesh covers it right now
+    this.set(x, y, z, key);
+  },
   tick: function () {
     var budget = BP.CFG.BUILD_BUDGET;
     while (budget > 0 && this.jobs.length) {
@@ -246,8 +273,15 @@ BP.Mesh = {
       nw[id] = c;
       if (!old[id] || old[id][3] !== c[3]) BP.World.set(c[0], c[1], c[2], c[3]);
     }
-    for (var o in old) if (!nw[o]) BP.World.set(old[o][0], old[o][1], old[o][2], "AIR");
     this.blocks[key] = nw;
+    for (var o in old) if (!nw[o]) BP.World.set(old[o][0], old[o][1], old[o][2], this.under(o, key));
+  },
+  // What should be visible at a cell when mesh "except" leaves it:
+  // another block mesh, else the static board / lobby cell, else air.
+  under: function (id, except) {
+    for (var k in this.blocks) if (k !== except && this.blocks[k][id]) return this.blocks[k][id][3];
+    var b = BP.World.base[id];
+    return b || "AIR";
   },
   clear: function (key) {
     if (!this.blocks[key]) return;

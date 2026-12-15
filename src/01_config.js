@@ -2,37 +2,44 @@
 // 01_config.js
 // Global namespace, tuning constants and data tables.
 // Everything else hangs off the single global "BP".
+// Stages live in 08_stages.js, items in 09_items.js.
 // ==================================================
 var BP = {};
-BP.VERSION = "step1-0.1.0";
+BP.VERSION = "step2-0.2.0";
 
 BP.CFG = {
   // Board origin [x, y, z]. null = auto (above the first player who joins).
   ORIGIN: null,
-  AUTO_HEIGHT: 24,       // how far above the first player the sky garden is built
+  AUTO_HEIGHT: 24,       // how far above the first player the sky boards are built
   SLOTS: 4,              // always a 4 player game (CPU fills empty slots)
   TURN_OPTIONS: [10, 15, 20],
   DEFAULT_TURNS: 10,
   LAST_TURNS_BONUS: 3,   // last N turns: blue / red coins x2
   START_COINS: 10,
   STAR_PRICE: 20,
+  BOO_STAR_PRICE: 50,
   BLUE_COINS: 3,
   RED_COINS: 3,
   MAX_ITEMS: 3,
+  SHOP_STOCK: 5,         // items offered per shop visit
   MESH_LIMIT: 400,       // hard cap for entities created by this world code
-  BUILD_BUDGET: 240,     // setBlock calls per tick for queued builds
+  BUILD_BUDGET: 260,     // setBlock calls per tick for queued builds
   BUILD_RETRY_PASSES: 200,
-  TILE_SPACING: 4,       // 3x3 tile + 1 gap
+  AREA: 60,              // every board fits in AREA x AREA blocks
+  AREA_MIN: -3,          // local x/z of the first block of the area
+  TILE_SPACING: 5,       // 3x3 tile + 2 block path
   STEP_MS: 440,          // time for one hop between tiles
   HOP_SUBSTEPS: 4,
   DICE_FRAME_MS: 150,
-  DICE_Y: 5,             // dice cube bottom, relative to board surface
+  DICE_Y: 5,             // dice cube bottom, relative to the tile
   HUMAN_DICE_TIMEOUT: 25000,
   MENU_TIMEOUT: 20000,
+  VOTE_MS: 12000,
+  ROULETTE_MS: 1800,
   CPU_THINK_MS: [700, 1400],
   CPU_HIT_MS: [1100, 1900],
-  CAM_MIN_H: 16,
-  CAM_MAX_H: 34,
+  CAM_MIN_H: 26,
+  CAM_MAX_H: 44,
   HUD_MS: 300,
   PIN_MS: 400,
   WATCHDOG_MS: 70000,
@@ -49,21 +56,29 @@ BP.BLOCKS = {
   STONE: ["Stone"],
   SMOOTH: ["Smooth Stone", "Stone"],
   PATH: ["Gravel", "Sand", "Stone"],
+  SAND: ["Sand", "Yellow Wool"],
   GLASS: ["Glass"],
   LEAVES: ["Maple Leaves", "Pine Leaves", "Green Wool", "Dirt"],
   LOG: ["Maple Log", "Pine Log", "Brown Wool", "Dirt"],
-  POND: ["Ice", "Light Blue Wool", "Glass"],
+  PLANKS: ["Maple Planks", "Pine Planks", "Brown Wool", "Dirt"],
+  POND: ["Light Blue Wool", "Ice", "Glass"],
+  SEA: ["Light Blue Wool", "Cyan Wool", "Ice"],
+  LAVA: ["Orange Wool", "Red Wool"],
   WHITE: ["White Wool", "White Concrete", "Snow"],
   BLACK: ["Black Wool", "Black Concrete", "Stone"],
   RED: ["Red Wool", "Red Concrete"],
   BLUE: ["Blue Wool", "Blue Concrete"],
   GREEN: ["Lime Wool", "Green Wool", "Lime Concrete"],
+  DGREEN: ["Green Wool", "Lime Wool"],
   YELLOW: ["Yellow Wool", "Yellow Concrete"],
   PURPLE: ["Purple Wool", "Purple Concrete", "Magenta Wool"],
+  MAGENTA: ["Magenta Wool", "Purple Wool"],
   ORANGE: ["Orange Wool", "Orange Concrete"],
   CYAN: ["Cyan Wool", "Light Blue Wool", "Blue Wool"],
+  LBLUE: ["Light Blue Wool", "Cyan Wool"],
   PINK: ["Pink Wool", "Magenta Wool", "Red Wool"],
   GRAY: ["Gray Wool", "Light Gray Wool", "Stone"],
+  LGRAY: ["Light Gray Wool", "Gray Wool", "Stone"],
   BROWN: ["Brown Wool", "Dirt"],
   GOLD: ["Gold Block", "Yellow Wool"]
 };
@@ -87,49 +102,32 @@ BP.CHARS = [
 BP.SLOT_COLORS = ["#ff6060", "#60a0ff", "#60e060", "#ffd840"];
 
 // Tile kinds: block = 3x3 colour, center = centre block, color = HUD colour.
+// pass = event fires when a piece passes (does not use a move).
 BP.TILES = {
-  blue:   { block: "BLUE",   center: "BLUE",   color: "#5a9cff" },
-  red:    { block: "RED",    center: "RED",    color: "#ff5a5a" },
-  happen: { block: "GREEN",  center: "GREEN",  color: "#5ae05a" },
-  item:   { block: "YELLOW", center: "YELLOW", color: "#ffe05a" },
-  demon:  { block: "PURPLE", center: "BLACK",  color: "#c06aff" },
-  shop:   { block: "CYAN",   center: "ORANGE", color: "#5ae8e8" },
-  start:  { block: "BLUE",   center: "WHITE",  color: "#5a9cff" },
-  star:   { block: "WHITE",  center: "GOLD",   color: "#ffe680" }
+  blue:    { block: "BLUE",   center: "BLUE",    color: "#5a9cff" },
+  red:     { block: "RED",    center: "RED",     color: "#ff5a5a" },
+  lucky:   { block: "GREEN",  center: "WHITE",   color: "#9cff7a" },
+  bad:     { block: "BLACK",  center: "RED",     color: "#c05050" },
+  item:    { block: "YELLOW", center: "YELLOW",  color: "#ffe05a" },
+  happen:  { block: "DGREEN", center: "YELLOW",  color: "#5ae05a" },
+  demon:   { block: "PURPLE", center: "BLACK",   color: "#c06aff" },
+  chance:  { block: "PINK",   center: "WHITE",   color: "#ff9ad0" },
+  vs:      { block: "ORANGE", center: "BLACK",   color: "#ffa040" },
+  shop:    { block: "CYAN",   center: "WHITE",   color: "#5ae8e8", pass: true },
+  boo:     { block: "WHITE",  center: "GRAY",    color: "#e0e0ff", pass: true },
+  start:   { block: "BLUE",   center: "WHITE",   color: "#5a9cff" },
+  star:    { block: "WHITE",  center: "GOLD",    color: "#ffe680", pass: true },
+  station: { block: "LGRAY",  center: "YELLOW",  color: "#d0d0d0", pass: true },
+  cannon:  { block: "BLACK",  center: "LGRAY",   color: "#909090", pass: true },
+  slot:    { block: "GOLD",   center: "RED",     color: "#ffd700" },
+  sea:     { block: "SEA",    center: "SEA",     color: "#80d0ff" }
 };
 
-// Items. Step 1 ships 4; the table is ready for 16.
-// timing "pre" = used before hitting the dice.
-BP.ITEMS = [
-  { key: "double", price: 5,  abbr: "2D", weight: 4, timing: "pre" },
-  { key: "triple", price: 10, abbr: "3D", weight: 2, timing: "pre" },
-  { key: "boots",  price: 3,  abbr: "+3", weight: 4, timing: "pre" },
-  { key: "magnet", price: 6,  abbr: "MG", weight: 3, timing: "pre" }
+// Kinds placed automatically on every board (share of the free tiles).
+BP.KIND_QUOTA = [
+  ["blue", 0.36], ["red", 0.13], ["lucky", 0.07], ["bad", 0.07], ["item", 0.09],
+  ["happen", 0.11], ["demon", 0.05], ["chance", 0.06], ["vs", 0.06]
 ];
 
-// Stages. Step 1 ships the test garden; 6 stages will be added here.
-// tiles: [gx, gz, kind]. next[] is built from "loop" + "links".
-BP.STAGES = {
-  garden: {
-    key: "garden",
-    tiles: [
-      // main loop (clockwise) 0..27
-      [0, 0, "start"], [1, 0, "blue"], [2, 0, "item"], [3, 0, "blue"], [4, 0, "blue"],
-      [5, 0, "red"], [6, 0, "blue"], [7, 0, "happen"], [8, 0, "blue"],
-      [8, 1, "blue"], [8, 2, "shop"], [8, 3, "red"], [8, 4, "blue"], [8, 5, "item"], [8, 6, "blue"],
-      [7, 6, "happen"], [6, 6, "blue"], [5, 6, "demon"], [4, 6, "blue"], [3, 6, "blue"],
-      [2, 6, "red"], [1, 6, "item"], [0, 6, "blue"],
-      [0, 5, "happen"], [0, 4, "blue"], [0, 3, "shop"], [0, 2, "red"], [0, 1, "blue"],
-      // shortcut 28..32 (branch at tile 4, rejoins at tile 18)
-      [4, 1, "red"], [4, 2, "happen"], [4, 3, "blue"], [4, 4, "demon"], [4, 5, "blue"]
-    ],
-    loop: 28,                       // tiles 0..loop-1 form a cycle
-    links: [[4, 28], [28, 29], [29, 30], [30, 31], [31, 32], [32, 18]],
-    starCandidates: [8, 14, 22, 30, 12, 24],
-    size: [9, 7],                   // grid size in tiles
-    podium: [26, 13],               // local x/z of the winner podium
-    trees: [[9, 6], [27, 20]],
-    ponds: [[6, 17, 12, 21], [23, 5, 29, 9]]
-  }
-};
-BP.STAGE_ORDER = ["garden"];
+BP.STAGES = {};      // filled by 08_stages.js
+BP.STAGE_ORDER = []; // vote order

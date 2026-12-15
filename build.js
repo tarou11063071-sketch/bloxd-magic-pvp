@@ -18,7 +18,10 @@ const ORDER = [
   "04_chars_ui.js",
   "05_board_core.js",
   "06_cpu_ai.js",
-  "07_main.js"
+  "07_main.js",
+  "08_stages.js",
+  "09_items.js",
+  "10_events.js"
 ];
 const pretty = process.argv.includes("--pretty");
 const useTerser = process.argv.includes("--terser");

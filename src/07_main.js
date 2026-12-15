@@ -12,13 +12,13 @@ BP.Input = {
       if (BP.now - (this.lastAlt[pid] || -1e9) < 150) return; // onPlayerClick + onPlayerAltAction dedupe
       this.lastAlt[pid] = BP.now;
     }
-    if (G.phase === "lobby") { if (!alt) BP.Lobby.click(pid, x, y, z); return; }
+    if (!BP.Game.inGame()) { if (!alt) BP.Lobby.click(pid, x, y, z); return; }
     var slot = BP.Game.slotOfPid(pid);
     if (!slot) return;
     if (BP.Menu.isOpen(slot)) { if (alt) BP.Menu.confirm(slot); else BP.Menu.move(slot, 1); return; }
     if (G.phase === "minigame") { BP.MG.input(slot, alt); return; }
     var a = BP.Dice.a;
-    if (G.phase === "play" && a && a.slot === slot && a.rolling) {
+    if (G.phase === "play" && a && a.slot === slot && a.rolling && !a.busy) {
       if (alt && slot.items.length && !a.itemUsed) BP.Items.openMenu(slot);
       else BP.Dice.hit();
     }
@@ -42,9 +42,15 @@ BP.Cmd = {
       BP.Lobby.pick(pid, key);
       return;
     }
-    if (c === "turns") { if (G.phase === "lobby") BP.Lobby.setTurns(pid, n); return; }
-    if (c === "start") { BP.Flow.start(pid); return; }
-    if (c === "reset") { if (G.phase !== "lobby") { BP.UI.sayAll("reset_by", [BP.playerName(pid)], "#ffb060"); BP.Flow.toLobby(); } return; }
+    if (c === "turns") { BP.Lobby.setTurns(pid, n); return; }
+    if (c === "start") { BP.Flow.openVote(pid); return; }
+    if (c === "vote") {
+      if (n >= 1 && n <= BP.STAGE_ORDER.length) BP.Lobby.vote(pid, BP.STAGE_ORDER[n - 1]);
+      else if (arg) BP.Lobby.vote(pid, arg.toLowerCase());
+      else BP.UI.chat(pid, BP.t(pid, "vote_list"), "#aaddff");
+      return;
+    }
+    if (c === "reset") { if (BP.Game.inGame()) { BP.UI.sayAll("reset_by", [BP.playerName(pid)], "#ffb060"); BP.Flow.toLobby(); } return; }
     if (c === "status") {
       var st = BP.Mesh.stats();
       BP.UI.chat(pid, "BP " + BP.VERSION + " phase=" + G.phase + " entities=" + st.entities + " pieces=" + st.pieces + " meshes=" + st.blockMeshes + " errors=" + BP.errors, "#aaaaaa");
@@ -54,8 +60,7 @@ BP.Cmd = {
     if (c === "roll" || c === "hit") { BP.Input.click(pid, false); return; }
     if (c === "item") {
       var a = BP.Dice.a;
-      if (a && a.slot === slot && slot.items[n - 1]) BP.Items.use(slot, slot.items[n - 1]);
-      else BP.UI.chat(pid, BP.t(pid, "cmd_item_no"), "#ffb060");
+      if (!(a && a.slot === slot && slot.items[n - 1] && BP.Items.use(slot, slot.items[n - 1]))) BP.UI.chat(pid, BP.t(pid, "cmd_item_no"), "#ffb060");
       return;
     }
     if (c === "pick" || c === "ok") {
@@ -66,7 +71,7 @@ BP.Cmd = {
     if (c === "next") { BP.Menu.move(slot, 1); return; }
   },
   help: function (pid) {
-    var keys = ["help_1", "help_2", "help_3", "help_4", "help_5"];
+    var keys = ["help_1", "help_2", "help_3", "help_4", "help_5", "help_6"];
     for (var i = 0; i < keys.length; i++) BP.UI.chat(pid, BP.t(pid, keys[i]), "#aaddff");
   }
 };
@@ -86,8 +91,7 @@ BP.Boot = {
     this.done = true;
     BP.G.phase = "lobby";
     BP.Lobby.setup(O);
-    BP.Board.load(BP.STAGE_ORDER[0], O);
-    BP.Board.build(function () { BP.UI.sayAll("board_ready", [], "#80ff80"); });
+    BP.Board.setOrigin(O);
     var on = BP.online();
     for (var i = 0; i < on.length; i++) BP.Lobby.welcome(on[i]);
   }
@@ -119,7 +123,7 @@ onPlayerJoin = function (playerId, fromGameReset) {
     BP.UI.forget(playerId);
     BP.Boot.tryInit();
     if (!BP.Boot.done) return;
-    if (BP.G.phase === "lobby") BP.Lobby.welcome(playerId);
+    if (!BP.Game.inGame()) BP.Lobby.welcome(playerId);
     else {
       if (BP.Lobby.order.indexOf(playerId) < 0) BP.Lobby.order.push(playerId);
       BP.Cam.place(playerId);
