@@ -158,7 +158,7 @@ function cameraCheck(BP) {
   const e = BP.CFG.CAM_ELEV * Math.PI / 180, dist = 27, worst = [];
   let hiddenTurn = 0, hiddenMap = 0;
   const ce = 62 * Math.PI / 180, c0 = BP.CFG.AREA_MIN + BP.CFG.AREA / 2;
-  const PM = [c0, 2 + 1 + 66 * Math.sin(ce), c0 + 4 - 66 * Math.cos(ce)];
+  const MD = BP.CFG.AREA * 1.1, PM = [c0, 2 + 1 + MD * Math.sin(ce), c0 + 4 - MD * Math.cos(ce)];
   B.tiles.forEach((t, i) => {
     const c = B.corner(i), cx = c[0] - O[0] + 1.5, cz = c[1] - O[2] + 1.5;
     const P = [cx, t.h + 1 + dist * Math.sin(e), cz - dist * Math.cos(e)];
@@ -182,7 +182,7 @@ function checkLayouts() {
   for (const key of BP.STAGE_ORDER) {
     BP.Board.generate(key);
     const B = BP.Board, T = B.tiles, err = (m) => problems.push(key + ": " + m);
-    if (T.length < 40 || T.length > 50) err("tile count " + T.length);
+    if (T.length < 50 || T.length > 100) err("tile count " + T.length);
     B.links.forEach((l) => {
       const a = T[l.a], b = T[l.b];
       if (Math.abs(a.gx - b.gx) + Math.abs(a.gz - b.gz) !== 1) err("link not adjacent " + l.a + "->" + l.b);
@@ -190,10 +190,10 @@ function checkLayouts() {
     });
     const free = T.filter((t, i) => B.outs[i].filter((l) => !l.lock).length >= 2).length;
     const locked = B.links.filter((l) => l.lock).length;
-    if (free < 3 || free > 4) err("free branches " + free);
+    if (free < 3 || free > 6) err("free branches " + free);
     if (locked !== 1) err("locked shortcuts " + locked);
     const stars = T.filter((t) => t.tags.starc).length;
-    if (stars < 5 || stars > 6) err("star candidates " + stars);
+    if (stars < 5 || stars > 8) err("star candidates " + stars);
     const kinds = {};
     T.forEach((t) => { kinds[t.kind] = (kinds[t.kind] || 0) + 1; });
     if (kinds.shop !== 2) err("shops " + kinds.shop);

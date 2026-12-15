@@ -25,7 +25,7 @@ BP.CFG = {
   MESH_LIMIT: 400,       // hard cap for entities created by this world code
   BUILD_BUDGET: 420,     // setBlock calls per tick for queued builds (stops early near the runtime limit)
   BUILD_RETRY_PASSES: 200,
-  AREA: 60,              // every board fits in AREA x AREA blocks
+  AREA: 80,              // every board fits in AREA x AREA blocks
   AREA_MIN: -3,          // local x/z of the first block of the area
   TILE_SPACING: 5,       // 3x3 tile + 2 block path
   STEP_MS: 440,          // time for one hop between tiles

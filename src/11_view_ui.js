@@ -40,7 +40,7 @@ BP.Cam = {
     var O = BP.Board.O, c = BP.CFG.AREA_MIN + BP.CFG.AREA / 2;
     var prev = { T: this.T, H: this.H };
     this.over = true;
-    this.look([O[0] + c, O[1] + 2, O[2] + c + 4], 66, 62, 900);
+    this.look([O[0] + c, O[1] + 2, O[2] + c + 4], BP.CFG.AREA * 1.1, 62, 900);
     var self = this;
     BP.Sched.after(ms || BP.CFG.MAP_VIEW_MS, function () {
       self.over = false;

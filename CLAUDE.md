@@ -92,19 +92,19 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 
 - A stage = `{ key, color, theme, podium, doubleStar?, icon, layout(L), decor(D), gimmick }` plus `stage_<key>` and `gimmick_<key>` text.
   `icon` is a real item name (B menu image).
-- Grid: one tile every `CFG.TILE_SPACING` (5) blocks; a tile is a 3x3 floor, joined by 2-block paths. Area 60x60.
+- Grid: one tile every `CFG.TILE_SPACING` (5) blocks; a tile is a 3x3 floor, joined by 2-block paths. Area 80x80 (grid 15x15).
 - `L.add(gx, gz, h, tags)`, `L.walk(from, "E3 S2+1 N1-2 W2=4")` (dir, steps, `+d`/`-d` height change per step, `=h` absolute),
   `L.link(a, b, {lock, tide})`, `L.tag` / `L.tagAt`. Tags: `start shop boo station stN.. cannon slot starc sea lava nightboo`.
   Untagged tiles get random kinds from `BP.KIND_QUOTA` every game.
-- Rules (checked by `test/sim.js`): 40-50 tiles, links only between grid neighbours, height 0-10 with steps <= 3,
-  3-4 free branches, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-6 star spots reachable without a key,
+- Rules (checked by `test/sim.js`): 50-100 tiles (current boards 67-72), links only between grid neighbours, height 0-10 with steps <= 3,
+  3-6 free branches, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-8 star spots reachable without a key,
   a landmark taller than 12, and the camera check: rays from the turn camera and the map overview to the 9 cells
   of every tile must not be blocked by opaque scenery (glass, water, lanterns, flowers, carpets count as see-through).
 - Scenery (`decor(D)`, local coordinates, floor y = -1, tile top y = h): use the deco kit. `Board.cells()` drops every
   decor cell above a tile or path column and clips to the area, so props never cover the route. Put tall things on
   the far side (+z) or the flanks; `D.free` / `D.claim` / `D.maxH` / `D.scatter` keep props off the route and low in
   front of tiles. Call `D.seed(n)` first so a board is identical every build (layer diffing). Build cost is about
-  10-18k cells per board (`CFG.BUILD_BUDGET` per tick, progress shown in the HUD).
+  14-24k cells per board (`CFG.BUILD_BUDGET` per tick, progress shown in the HUD).
 - Gimmick hooks (all optional, called by `BP.gim(name, ...)`): `setup`, `roundStart(done)`, `roundEnd(turn, done)`,
   `turnStart(slot, done)`, `pass(slot, tile, cont) -> bool`, `land(slot, kind, done) -> bool`, `anyLand`, `happen(slot, done)`,
   `starPrice`, `demonMult`, `linkOpen(link)`, `kindOverride(tile)`, `extraBoo(tile)`, `hopArc(tile)`, `hud(lang)`, `cleanup`.
