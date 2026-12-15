@@ -1,8 +1,8 @@
 // ==================================================
 // 08_stages.js
 // Layout builder + the 6 vote-able boards and their gimmicks.
-// Every board: 80x80 blocks, 50-100 tiles (3x3 + 2 block paths),
-// 3+ free branches + 1 locked (key door) shortcut, 5-8 star spots,
+// Every board: 80x80 blocks, about 80 tiles (sim: 50-100) (3x3 + 2 block paths),
+// 4-12 free branches + 1 locked (key door) shortcut, 5-9 star spots,
 // 2 shops, 1 ghost point, heights between 0 and +10.
 // Grid: tile (gx, gz) occupies local x = gx*5 .. gx*5+2.
 // ==================================================
@@ -99,24 +99,21 @@ BP.STAGES.garden = {
   theme: { ground: "GRASS", support: "STONE", supportMode: "full", path: "PATH", door: "BROWN" },
   podium: [70, 50],
   layout: function (L) {
-    // outer loop (gx 1..12, rising to +4 on the east side)
-    var s = L.add(1, 1, 0, "start");
-    var top = L.walk(s, "E7 E1+1 E1+1 E1+1 E1");
-    var right = L.walk(BP.last(top), "S1+1 S1 S1-1 S1 S1-1 S1 S1-1 S1 S1-1 S2");
-    var bottom = L.walk(BP.last(right), "W11");
-    var left = L.walk(BP.last(bottom), "N10");
-    L.link(BP.last(left), s);
-    // raised inner ring around the fountain plaza (gx 4..9, +2)
-    var i0 = L.add(4, 4, 2);
-    var a = L.walk(i0, "S5"), b = L.walk(BP.last(a), "E5"), c = L.walk(BP.last(b), "N5"), d = L.walk(BP.last(c), "W4");
-    L.link(BP.last(d), i0);
-    // 4 stone bridges over the moat (the east one is the key door)
-    var w = L.walk(L.at(1, 6), "E1+1 E1"); L.link(BP.last(w), L.at(4, 6));
-    var n = L.walk(L.at(6, 4), "N1-1 N1"); L.link(BP.last(n), L.at(6, 1));
-    var e = L.walk(L.at(12, 7), "W1 W1", { lock: true }); L.link(BP.last(e), L.at(9, 7));
-    var so = L.walk(L.at(7, 9), "S1-1 S1"); L.link(BP.last(so), L.at(7, 12));
-    L.tagAt(5, 1, "shop"); L.tagAt(5, 9, "shop"); L.tagAt(10, 12, "boo"); L.tagAt(9, 6, "nightboo");
-    [[9, 1], [12, 5], [4, 12], [1, 9], [4, 7], [9, 8], [7, 4]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
+    // four-leaf clover: a raised fountain ring (+3) with 4 petal loops,
+    // 2 stone bridges between petals and a key-door stem through the moat
+    var R0 = L.add(5, 5, 3);
+    var ring = L.walk(R0, "E3 S3 W3 N2"); L.link(BP.last(ring), R0);
+    var A = L.walk(R0, "N1-1 N1-1 N1 N1-1 W4 S4 E1 E1+1 E1"); L.link(BP.last(A), R0);
+    var va = L.walk(A[1], "W1 W1 S1"); L.link(BP.last(va), A[13]);
+    var B = L.walk(ring[2], "N1-1 N1 N1+1 N1+1 E1+1 E1 E1 E1-1 S1 S1-1 S1 S1-1 W1 W1 W1"); L.link(BP.last(B), ring[2]);
+    var C = L.walk(ring[5], "S1-1 S1 S1-1 S1 E4 N4 W1 W1 W1"); L.link(BP.last(C), ring[5]);
+    var D = L.walk(ring[8], "S1-1 S1-1 S1 S1 W4 N4 E1 E1 E1"); L.link(BP.last(D), ring[8]);
+    var ab = L.walk(A[3], "E1+1 E1+1"); L.link(BP.last(ab), B[3]);
+    var cd = L.walk(C[3], "W1 W1"); L.link(BP.last(cd), D[3]);
+    var stem = L.walk(ring[1], "N1 N1 N1-1", { lock: true }); L.link(BP.last(stem), ab[1]);
+    L.tag(A[9], "start"); L.tag(ring[3], "nightboo");
+    L.tagAt(12, 3, "shop"); L.tagAt(1, 10, "shop"); L.tagAt(10, 12, "boo");
+    [[3, 1], [11, 1], [12, 10], [3, 12], [3, 3], [10, 5], [6, 8]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {
@@ -139,7 +136,7 @@ BP.STAGES.garden = {
       // sun / moon above the gazebo behind the board + floating lanterns on the moat at night
       var cx = O[0] + 33, cz = O[2] + 70, y = O[1] + 18;
       for (var dx = -1; dx <= 1; dx++) for (var dy = 0; dy <= 2; dy++) if (dx * dx + (dy - 1) * (dy - 1) < 2) cells.push([cx + dx, y + dy, cz, night ? "NE_WHITE" : "NE_YELLOW"]);
-      if (night) [[13, 13], [54, 13], [13, 54], [54, 54], [26, 13], [41, 54]].forEach(function (p) { cells.push([O[0] + p[0], O[1], O[2] + p[1], "LANTERN"]); });
+      if (night) [[33, 13], [33, 54], [13, 33], [54, 33], [23, 33], [44, 33]].forEach(function (p) { cells.push([O[0] + p[0], O[1], O[2] + p[1], "LANTERN"]); });
       BP.Mesh.draw("sky", cells);
       var ps = BP.online();
       for (var i = 0; i < ps.length; i++) BP.UI.opt(ps[i], "cameraTint", night ? [0.05, 0.05, 0.25, 0.35] : [0, 0, 0, 0]);
@@ -171,31 +168,30 @@ BP.STAGES.pirates = {
   theme: { ground: "SEA", support: "PINE_PLANKS", supportMode: "full", path: "PLANKS", door: "BROWN" },
   podium: [70, 62],
   layout: function (L) {
-    // NW island ring (gx 1..4, gz 1..4), entered from the west pier at (2,4)
-    var nwIn = L.add(2, 4, 2);
-    var nw = L.walk(nwIn, "W1 N1 N1 N1=3 E1=2 E1 E1 S1 S1 S1 W1");
-    L.link(BP.last(nw), nwIn);
-    // north pier -> NE island ring (gx 9..12, gz 1..4, up to +4)
-    var pierN = L.walk(L.at(4, 2), "E1=1 E1 E1 E1");
-    var neIn = L.walk(BP.last(pierN), "E1=2")[0];
-    var ne = L.walk(neIn, "N1 E1+1 E1+1 E1 S1 S1-1 S1-1 W1 W1 W1 N1");
-    L.link(BP.last(ne), neIn);
-    // east pier -> south island ring (gx 5..10, gz 9..12)
-    var pierE = L.walk(L.at(11, 4), "S1=1 S1 S1 S1 S1");
-    var sIn = L.add(10, 9, 2); L.link(BP.last(pierE), sIn);
-    var sr = L.walk(sIn, "W5 S1 S1 S1=3 E1 E1 E1=2 E1 E1 N1 N1");
-    L.link(BP.last(sr), sIn);
-    // treasure vault shortcut across the south island (key door)
-    var lk = L.walk(L.at(10, 10), "W1 W1 W1 W1", { lock: true }); L.link(BP.last(lk), L.at(5, 10));
-    // west pier back to the NW island
-    var pierW = L.walk(L.at(5, 10), "W1=1 W1 W1 N1 N1 N1 N1 N1"); L.link(BP.last(pierW), nwIn);
-    // undersea shortcut (open at low tide only)
-    var sea = L.walk(L.at(4, 4), "E1=0 E1 S1 S1 S1 S1", { tide: true });
-    L.link(BP.last(sea), L.at(6, 9));
+    // island A (start), pier, island B (hill), gangway onto the pirate ship
+    // (2 decks), gangplank to island C (treasure vault = key door),
+    // west pier home, low-tide sea route, rope bridge B -> C
+    var a0 = L.add(2, 4, 1);
+    var A = L.walk(a0, "W1 N1 N1+1 N1 E1 E1 E1-1 S1 S1 S1 W1"); L.link(BP.last(A), a0);
+    var pAB = L.walk(A[6], "E1 E1 E1");
+    var b0 = L.add(8, 1, 2); L.link(BP.last(pAB), b0);
+    var B = L.walk(b0, "E1+1 E1+1 E1-1 S1 S1-1 S1-1 W1 W1 W1 N1+1 N1"); L.link(BP.last(B), b0);
+    var sh = L.walk(B[3], "E1=3 E1=5 S1=4 S1 S1 S1 S1 S1 S1 S1");
+    var low = L.walk(sh[3], "W1=3 S1 S1 S1 S1 S1 S1");
+    L.link(BP.last(sh), BP.last(low));
+    var c0 = L.add(10, 8, 2);
+    var gang = L.walk(BP.last(low), "W1=2");
+    var C = L.walk(c0, "S1 S1 S1 W1 W1+1 W1 W1-1 W1 N1 N1 N1 E1 E1 E1 E1"); L.link(BP.last(C), c0);
+    L.link(gang[0], C[1]);
+    var vault = L.walk(C[1], "W1 W1 W1 W1", { lock: true }); L.link(BP.last(vault), C[8]);
+    var pW = L.walk(C[8], "W1=1 W1 W1 N1 N1 N1 N1 N1"); L.link(BP.last(pW), a0);
+    var sea = L.walk(A[8], "E1=0 E1 S1 S1 S1 S1", { tide: true }); L.link(BP.last(sea), C[11]);
     sea.forEach(function (i) { L.tag(i, "sea blue"); });
-    L.tagAt(1, 3, "start"); L.tagAt(1, 1, "cannon"); L.tagAt(7, 12, "cannon");
-    L.tagAt(3, 1, "shop"); L.tagAt(11, 7, "shop"); L.tagAt(9, 12, "boo");
-    [[2, 1], [12, 2], [11, 5], [5, 12], [2, 8], [9, 4], [8, 9]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
+    var rope = L.walk(B[6], "S1 S1 S1"); L.link(BP.last(rope), c0);
+    sh.slice(1).concat(low).forEach(function (i) { L.tag(i, "ship"); });
+    L.tag(A[1], "start"); L.tag(A[3], "cannon"); L.tagAt(7, 11, "cannon");
+    L.tagAt(9, 1, "shop"); L.tagAt(5, 9, "shop"); L.tagAt(13, 7, "boo");
+    [[3, 1], [11, 3], [13, 9], [12, 6], [8, 11], [2, 7], [8, 8]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {
@@ -274,26 +270,29 @@ BP.STAGES.pirates = {
 BP.STAGES.metro = {
   key: "metro", color: "LGRAY",
   theme: { ground: "SMOOTH", support: "LGRAY", supportMode: "pillar", path: "BLACK", door: "YELLOW" },
-  podium: [74, 45],
+  podium: [56, 49],
   layout: function (L) {
-    var s = L.add(1, 1, 0);
-    var top = L.walk(s, "E11"), right = L.walk(BP.last(top), "S10");
-    var bottom = L.walk(BP.last(right), "W11"), left = L.walk(BP.last(bottom), "N9");
-    L.link(BP.last(left), s);
-    // elevated highway (2nd floor, up to +6) crossing over the street
-    var hw = L.walk(L.at(1, 6), "E1=2 E1=4 E1=6 E5 E1=4 E1=2");
-    L.link(BP.last(hw), L.at(12, 6));
-    var st = L.walk(L.at(6, 1), "S9");
-    L.link(BP.last(st), L.at(6, 11));
-    var alley = L.walk(st[7], "W1 S1");
-    L.link(BP.last(alley), L.at(5, 11));
-    var lk = L.walk(L.at(12, 9), "W5", { lock: true });
-    L.link(BP.last(lk), st[7]);
-    L.tag(s, "start");
-    L.tagAt(3, 1, "station stN"); L.tagAt(12, 3, "station stE"); L.tagAt(9, 11, "station stS"); L.tagAt(1, 9, "station stW");
-    L.tagAt(10, 1, "shop"); L.tagAt(3, 11, "shop"); L.tag(st[1], "boo");
-    L.tagAt(8, 1, "starc"); L.tagAt(12, 8, "starc"); L.tagAt(4, 11, "starc"); L.tagAt(1, 3, "starc");
-    L.tag(hw[6], "starc"); L.tag(alley[1], "starc");
+    // one-way street grid (rows gz 1/4/8/11 alternate E/W, columns gx
+    // 1/5/9/13 alternate N/S); row 4 is the elevated highway (+6) with
+    // ramps on the crossing streets; a locked back alley
+    var T = {}, H = function (gx, gz) {
+      if (gz === 4) return [0, 0, 2, 4, 6, 6, 6, 6, 6, 6, 6, 4, 2, 0][gx];
+      if (gx === 5 || gx === 9) return { 2: 2, 3: 4, 5: 4, 6: 2 }[gz] || 0;
+      return 0;
+    };
+    var get = function (gx, gz) { var k = gx + "," + gz; if (T[k] === undefined) T[k] = L.add(gx, gz, H(gx, gz)); return T[k]; };
+    var i, j;
+    [[1, 1], [4, -1], [8, 1], [11, -1]].forEach(function (r) {
+      for (i = 1; i < 13; i++) { var a = r[1] > 0 ? i : 14 - i, b = a + r[1]; L.link(get(a, r[0]), get(b, r[0])); }
+    });
+    [[1, -1], [5, 1], [9, -1], [13, 1]].forEach(function (c) {
+      for (j = 1; j < 11; j++) { var a = c[1] > 0 ? j : 12 - j, b = a + c[1]; L.link(get(c[0], a), get(c[0], b)); }
+    });
+    var alley = L.walk(get(7, 8), "S1 S1", { lock: true }); L.link(BP.last(alley), get(7, 11));
+    L.tag(get(1, 1), "start");
+    L.tag(get(3, 1), "station stN"); L.tag(get(13, 6), "station stE"); L.tag(get(11, 11), "station stS"); L.tag(get(1, 6), "station stW");
+    L.tag(get(7, 1), "shop"); L.tag(get(3, 11), "shop"); L.tag(get(11, 8), "boo");
+    [[11, 1], [7, 4], [13, 9], [3, 8], [9, 10], [5, 6], [1, 3]].forEach(function (p) { L.tag(get(p[0], p[1]), "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {
@@ -356,22 +355,24 @@ BP.STAGES.casino = {
   theme: { ground: "BLACK", support: "PURPLE", supportMode: "full", path: "MAGENTA", door: "GOLD" },
   podium: [70, 70],
   layout: function (L) {
+    // carpet loop + amidakuji: 2 stage lanes (down on the left, up on the
+    // right) with rungs above and below the giant roulette, side rungs
+    // and a locked VIP lounge
     var s = L.add(1, 1, 0, "start");
-    var l1 = L.walk(s, "S11"), l2 = L.walk(BP.last(l1), "E11");
-    var l3 = L.walk(BP.last(l2), "N1+1 N1+1 N1 N1 N1 N1 N1-1 N1-1 N1 N1 N1");
-    var l4 = L.walk(BP.last(l3), "W10");
-    L.link(BP.last(l4), s);
-    // purple stage ring around the giant roulette (+3)
-    var i0 = L.add(4, 4, 3);
-    var a = L.walk(i0, "E5"), b = L.walk(BP.last(a), "S5"), c = L.walk(BP.last(b), "W5"), d = L.walk(BP.last(c), "N4");
-    L.link(BP.last(d), i0);
-    var b1 = L.walk(L.at(7, 1), "S1=2 S1"); L.link(BP.last(b1), L.at(7, 4));
-    var b2 = L.walk(L.at(6, 12), "N1=2 N1", { lock: true }); L.link(BP.last(b2), L.at(6, 9));
-    var b3 = L.walk(L.at(4, 7), "W1=2 W1"); L.link(BP.last(b3), L.at(1, 7));
-    var b4 = L.walk(L.at(9, 6), "E1=2 E1"); L.link(BP.last(b4), L.at(12, 6));
-    L.tagAt(1, 8, "slot"); L.tagAt(10, 12, "slot"); L.tagAt(12, 4, "slot");
-    L.tagAt(5, 1, "shop"); L.tagAt(9, 8, "shop"); L.tagAt(3, 12, "boo");
-    [[1, 10], [12, 9], [8, 12], [6, 4], [8, 9], [11, 1], [4, 5]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
+    var top = L.walk(s, "E11");
+    var right = L.walk(BP.last(top), "S1+1 S1+1 S1 S1 S1 S1 S1 S1 S1-1 S1-1");
+    var bottom = L.walk(BP.last(right), "W11");
+    var left = L.walk(BP.last(bottom), "N9"); L.link(BP.last(left), s);
+    var lnL = L.walk(L.at(4, 1), "S1+1 S1+1 S1+1 S1 S1 S1 S1 S1-1 S1-1"); L.link(BP.last(lnL), L.at(4, 11));
+    var lnR = L.walk(L.at(9, 11), "N1+1 N1+1 N1+1 N1 N1 N1 N1 N1-1 N1-1"); L.link(BP.last(lnR), L.at(9, 1));
+    var r1 = L.walk(lnL[1], "E4"); L.link(BP.last(r1), lnR[7]);
+    var r2 = L.walk(lnR[1], "W4"); L.link(BP.last(r2), lnL[7]);
+    var r3 = L.walk(L.at(1, 7), "E1+1 E1+1"); L.link(BP.last(r3), lnL[5]);
+    var r4 = L.walk(lnR[5], "E1 E1-1"); L.link(BP.last(r4), L.at(12, 5));
+    var vip = L.walk(L.at(12, 3), "E1+1 S1 S1 S1 S1 S1", { lock: true }); L.link(BP.last(vip), L.at(12, 8));
+    L.tagAt(6, 1, "slot"); L.tagAt(13, 6, "slot"); L.tagAt(7, 11, "slot");
+    L.tagAt(10, 1, "shop"); L.tagAt(3, 11, "shop"); L.tagAt(1, 4, "boo");
+    [[12, 7], [1, 9], [6, 3], [7, 9], [4, 6], [9, 7], [8, 1]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {
@@ -438,29 +439,30 @@ BP.STAGES.space = {
   theme: { ground: null, support: null, supportMode: "none", path: "CYAN", door: "MAGENTA" },
   podium: [72, 36],
   layout: function (L) {
-    // deck = 4 x 4 ring: from the entry a long way and a short way meet at the exit
-    var deck = function (entry, longSpec, shortSpec, lock) {
-      var lg = L.walk(entry, longSpec), sh = L.walk(entry, shortSpec, lock ? { lock: true } : null);
-      L.link(BP.last(sh), BP.last(lg));
-      lg.concat(sh, [entry]).forEach(function (i) { L.tag(i, "deck"); });
-      return BP.last(lg);
+    // 4 corner decks (one-way 3 x 3 rings you may circle again), 4 light
+    // bridges, an orbit ring (+5) above the black hole with 2 spokes in
+    // (the west one is the key door) and 2 spokes out
+    var deck = function (gx, gz, h, spec) {
+      var e = L.add(gx, gz, h), d = L.walk(e, spec); L.link(BP.last(d), e);
+      d.concat([e]).forEach(function (i) { L.tag(i, "deck"); });
+      return { e: e, x: d[1] };
     };
-    var nwIn = L.add(2, 4, 2);
-    var nwOut = deck(nwIn, "W1 N1 N1 N1 E1 E1 E1 S1", "E1 E1 N1");
-    var bN = L.walk(nwOut, "E1+1 E1 E1 E1+1 E1");
-    var neIn = L.walk(BP.last(bN), "E1")[0];
-    var neOut = deck(neIn, "N1 E1 E1 E1 S1 S1 S1 W1", "S1 S1 E1");
-    var bE = L.walk(neOut, "S1+1 S1 S1 S1+1 S1");
-    var seIn = L.walk(BP.last(bE), "S1")[0];
-    var seOut = deck(seIn, "E1 S1 S1 S1 W1 W1 W1 N1", "W1 W1 S1");
-    var bS = L.walk(seOut, "W1-1 W1 W1-1 W1 W1-1");
-    var swIn = L.walk(BP.last(bS), "W1")[0];
-    var swOut = deck(swIn, "S1 W1 W1 W1 N1 N1 N1 E1", "N1 N1 W1", true);
-    var bW = L.walk(swOut, "N1 N1-1 N1 N1 N1");
-    L.link(BP.last(bW), nwIn);
+    var NW = deck(2, 3, 2, "E1 N1 N1 W1 W1 S1 S1"), NE = deck(11, 2, 4, "S1 E1 E1 N1 N1 W1 W1");
+    var SE = deck(12, 11, 6, "W1 S1 S1 E1 E1 N1 N1"), SW = deck(3, 12, 3, "N1 W1 W1 S1 S1 E1 E1");
+    var bN = L.walk(NW.x, "E1 E1+1 E1 E1 E1 E1+1 E1"); L.link(BP.last(bN), NE.e);
+    var bE = L.walk(NE.x, "S1 S1+1 S1 S1 S1 S1+1 S1"); L.link(BP.last(bE), SE.e);
+    var bS = L.walk(SE.x, "W1 W1-1 W1 W1-1 W1 W1-1 W1"); L.link(BP.last(bS), SW.e);
+    var bW = L.walk(SW.x, "N1 N1 N1 N1-1 N1 N1 N1"); L.link(BP.last(bW), NW.e);
+    var o0 = L.add(7, 5, 5);
+    var orb = L.walk(o0, "E2 S4 W4 N4 E1"); L.link(BP.last(orb), o0);
+    var s1 = L.walk(L.at(7, 2), "S1+1 S1+1"); L.link(BP.last(s1), o0);
+    var s2 = L.walk(L.at(2, 7), "E1+1 E1+1", { lock: true }); L.link(BP.last(s2), L.at(5, 7));
+    var s3 = L.walk(L.at(9, 7), "E1 E1"); L.link(BP.last(s3), L.at(12, 7));
+    var s4 = L.walk(L.at(7, 9), "S1 S1-1"); L.link(BP.last(s4), L.at(7, 12));
+    orb.concat([o0]).forEach(function (i) { L.tag(i, "orbit"); });
     L.tagAt(1, 2, "start");
-    L.tagAt(3, 1, "shop"); L.tagAt(13, 12, "shop"); L.tagAt(12, 7, "boo");
-    [[1, 1], [13, 1], [13, 13], [1, 13], [7, 2], [7, 12], [2, 7]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
+    L.tagAt(3, 1, "shop"); L.tagAt(13, 12, "shop"); L.tagAt(12, 8, "boo");
+    [[1, 1], [13, 1], [13, 13], [1, 13], [9, 9], [5, 5], [10, 2]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {
@@ -525,25 +527,28 @@ BP.STAGES.volcano = {
   doubleStar: true,
   podium: [70, 70],
   layout: function (L) {
-    // spiral outer loop: high on the north, lava on the south
-    var s = L.add(1, 1, 5);
-    var top = L.walk(s, "E1 E1+1 E6 E1-1 E1 E1-1");
-    var right = L.walk(BP.last(top), "S2 S1-1 S2 S1-1 S1 S1-1 S1 S1-1 S1");
-    var bottom = L.walk(BP.last(right), "W1 W1+1 W1+1 W1 W1-1 W1 W1-1 W4");
-    var left = L.walk(BP.last(bottom), "N1+1 N1+1 N1 N1+1 N1 N1+1 N1 N1+1 N1 N1");
-    L.link(BP.last(left), s);
-    // summit ring (+10) around the crater
+    // lava plain loop, terraced switchback up the front face to the
+    // summit ring (+10) around the crater, 3 descents (east chute, west
+    // trail, back slope), a terrace escape path and a locked gondola
+    var s = L.add(1, 1, 1);
+    var top = L.walk(s, "E10");
+    var right = L.walk(BP.last(top), "S1 S1 S1 S1 S1 S1-1 S1 S1 S1 S1");
+    var bottom = L.walk(BP.last(right), "W1 W1 W1 W1+1 W1 W1 W1-1 W1 W1 W1");
+    var left = L.walk(BP.last(bottom), "N1 N1 N1 N1+1 N1 N1 N1 N1 N1"); L.link(BP.last(left), s);
+    var sw = L.walk(L.at(3, 1), "S1+1 E1 E1+1 E1 E1+1 E1 E1+1 E1 S1+1 W1 W1+1 W1 W1+1 W1 W1 S1+1 E1 E1");
     var c0 = L.add(5, 5, 10);
-    var cr = L.walk(c0, "E3 S3 W3 N2");
-    L.link(BP.last(cr), c0);
-    var w = L.walk(L.at(1, 6), "E1+2 E1+2 E1+1"); L.link(BP.last(w), L.at(5, 6));
-    var e = L.walk(L.at(8, 6), "E1-2 E1-2 E1-2"); L.link(BP.last(e), L.at(12, 6));
-    var so = L.walk(L.at(6, 8), "S1-3 S1-2 S1-2"); L.link(BP.last(so), L.at(6, 12));
-    var lk = L.walk(L.at(6, 1), "S1+1 S1+1 S1+1", { lock: true }); L.link(BP.last(lk), L.at(6, 5));
+    var ring = L.walk(c0, "E3 S3 W3 N2"); L.link(BP.last(ring), c0);
+    L.link(BP.last(sw), ring[0]);
+    var dE = L.walk(L.at(8, 6), "E1-3 E1-3"); L.link(BP.last(dE), L.at(11, 6));
+    var dW = L.walk(L.at(5, 7), "W1-3 W1-3 W1-2"); L.link(BP.last(dW), L.at(1, 7));
+    var dS = L.walk(L.at(6, 8), "S1-3 S1-3"); L.link(BP.last(dS), L.at(6, 11));
+    var esc = L.walk(L.at(4, 3), "W1-3 W1-2"); L.link(BP.last(esc), L.at(1, 3));
+    var gon = L.walk(L.at(1, 4), "E1+3 E1+3", { lock: true }); L.link(BP.last(gon), L.at(4, 4));
     L.tagAt(1, 10, "start");
-    [[12, 10], [12, 11], [12, 12], [11, 12], [10, 12], [7, 12], [6, 12], [5, 12], [4, 12], [3, 12], [2, 12], [1, 12], [1, 11]].forEach(function (p) { L.tagAt(p[0], p[1], "lava"); });
-    L.tagAt(9, 1, "shop"); L.tagAt(1, 4, "shop"); L.tagAt(12, 8, "boo");
-    [[4, 1], [12, 4], [9, 12], [1, 7], [7, 5], [10, 6], [2, 6]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
+    for (var x = 1; x <= 11; x++) L.tagAt(x, 11, "lava");
+    [[11, 8], [11, 9], [11, 10]].forEach(function (p) { L.tagAt(p[0], p[1], "lava"); });
+    L.tagAt(9, 1, "shop"); L.tagAt(1, 5, "shop"); L.tagAt(11, 4, "boo");
+    [[6, 1], [11, 3], [8, 11], [1, 9], [8, 8], [9, 2], [3, 7]].forEach(function (p) { L.tagAt(p[0], p[1], "starc"); });
   },
   // decor: see 13_stage_art.js
   gimmick: {

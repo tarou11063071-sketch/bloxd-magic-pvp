@@ -190,10 +190,17 @@ function checkLayouts() {
     });
     const free = T.filter((t, i) => B.outs[i].filter((l) => !l.lock).length >= 2).length;
     const locked = B.links.filter((l) => l.lock).length;
-    if (free < 3 || free > 6) err("free branches " + free);
+    if (free < 4 || free > 12) err("free branches " + free);
+    // every tile can reach every other one without the key or the tide
+    T.forEach((t, i) => {
+      if (!B.outs[i].some((l) => !l.lock && !l.tide)) err("dead end at " + t.gx + "," + t.gz);
+      const sn = new Set([i]), qq = [i];
+      while (qq.length) { const u = qq.shift(); B.outs[u].forEach((l) => { if (!l.lock && !l.tide && !sn.has(l.b)) { sn.add(l.b); qq.push(l.b); } }); }
+      if (!sn.has(B.startTile) && !t.tags.sea) err("no way back to start from " + t.gx + "," + t.gz);
+    });
     if (locked !== 1) err("locked shortcuts " + locked);
     const stars = T.filter((t) => t.tags.starc).length;
-    if (stars < 5 || stars > 8) err("star candidates " + stars);
+    if (stars < 5 || stars > 9) err("star candidates " + stars);
     const kinds = {};
     T.forEach((t) => { kinds[t.kind] = (kinds[t.kind] || 0) + 1; });
     if (kinds.shop !== 2) err("shops " + kinds.shop);

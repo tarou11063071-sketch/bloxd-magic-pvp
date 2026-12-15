@@ -96,8 +96,8 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 - `L.add(gx, gz, h, tags)`, `L.walk(from, "E3 S2+1 N1-2 W2=4")` (dir, steps, `+d`/`-d` height change per step, `=h` absolute),
   `L.link(a, b, {lock, tide})`, `L.tag` / `L.tagAt`. Tags: `start shop boo station stN.. cannon slot starc sea lava nightboo`.
   Untagged tiles get random kinds from `BP.KIND_QUOTA` every game.
-- Rules (checked by `test/sim.js`): 50-100 tiles (current boards 67-72), links only between grid neighbours, height 0-10 with steps <= 3,
-  3-6 free branches, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-8 star spots reachable without a key,
+- Rules (checked by `test/sim.js`): 50-100 tiles (current boards 78-84, about 82 on average, each with its own route shape), links only between grid neighbours, height 0-10 with steps <= 3,
+  4-12 free branches, no dead end and a way back to start from every tile without key or tide, exactly 1 locked link (key door), 2 shops, 1 ghost, 5-9 star spots reachable without a key,
   a landmark taller than 12, and the camera check: rays from the turn camera and the map overview to the 9 cells
   of every tile must not be blocked by opaque scenery (glass, water, lanterns, flowers, carpets count as see-through).
 - Scenery (`decor(D)`, local coordinates, floor y = -1, tile top y = h): use the deco kit. `Board.cells()` drops every
