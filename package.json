@@ -1,0 +1,14 @@
+{
+  "name": "bloxd-party",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bloxd Party - a party board game World Code for Bloxd.io",
+  "scripts": {
+    "build": "node build.js",
+    "build:min": "node build.js --terser",
+    "test": "node build.js && node test/sim.js"
+  },
+  "devDependencies": {
+    "terser": "^5.31.0"
+  }
+}
