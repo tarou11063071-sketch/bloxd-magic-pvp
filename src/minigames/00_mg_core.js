@@ -29,6 +29,9 @@ BP.addText({
   mg_mode_banner: "{0} のミニゲーム!",
   mg_color_line: "マスの色  青: {0}  /  赤: {1}",
   mg_team_blue: "青チーム", mg_team_red: "赤チーム", mg_nobody: "なし",
+  mg_team_solo: "ソロ", mg_team_trio: "3人チーム",
+  mg_teams_2v2: "青チーム: {0}  /  赤チーム: {1}", mg_teams_1v3: "ソロ: {0}  /  3人チーム: {1}",
+  mg_you_team: "あなた: {0}", mg_team_win: "{0} の勝ち!",
   mg_fallback: "{0} のミニゲームは準備中なので、4人バトルで遊びます",
   mg_picks: "候補: {0}",
   mg_decided: "決定! {0}",
@@ -53,6 +56,9 @@ BP.addText({
   mg_mode_banner: "{0} minigame!",
   mg_color_line: "Space colours  blue: {0}  /  red: {1}",
   mg_team_blue: "Blue team", mg_team_red: "Red team", mg_nobody: "nobody",
+  mg_team_solo: "Solo", mg_team_trio: "Team of 3",
+  mg_teams_2v2: "Blue team: {0}  /  Red team: {1}", mg_teams_1v3: "Solo: {0}  /  Team of 3: {1}",
+  mg_you_team: "You: {0}", mg_team_win: "{0} wins!",
   mg_fallback: "{0} minigames are not ready yet: playing a free-for-all",
   mg_picks: "Picks: {0}",
   mg_decided: "It's {0}!",
@@ -215,6 +221,14 @@ BP.Arena = {
       for (var y = Math.min(y0, y1); y <= Math.max(y0, y1); y++)
         for (var z = Math.min(z0, z1); z <= Math.max(z0, z1); z++) this.set(x, y, z, key);
   },
+  // first cell that stops a body along a ray (water, carpets, air pass)
+  raySolid: function (o, d, len) {
+    for (var t = 0.2; t <= len; t += 0.2) {
+      var x = Math.floor(o[0] + d[0] * t), y = Math.floor(o[1] + d[1] * t), z = Math.floor(o[2] + d[2] * t);
+      if (this.solid(x, y, z)) return [x, y, z];
+    }
+    return null;
+  },
   // first solid cell along a ray (local origin / direction), up to len blocks
   ray: function (o, d, len) {
     for (var t = 0.2; t <= len; t += 0.15) {
@@ -236,6 +250,8 @@ BP.MG = {
   PAY: [10, 6, 3, 0],
   WOOL: ["W_RED", "W_BLUE", "W_LIME", "W_YELLOW"],
   WOOL_ITEM: ["Red Wool", "Blue Wool", "Lime Wool", "Yellow Wool"],
+  TWOOL: ["W_BLUE", "W_RED"],
+  TWOOL_ITEM: ["Blue Wool", "Red Wool"],
 
   register: function (g, inPool) {
     g.mode = g.mode || "ffa";
@@ -296,6 +312,10 @@ BP.MG = {
     var modeFn = function (m) { return function (l) { return BP.tl(l, "mg_mode_" + m); }; };
     if (want !== info.mode) BP.UI.sayAll("mg_fallback", [modeFn(want)], "#ffb060");
     BP.UI.bigAll(opt && opt.pot ? "vs_title" : "mg_mode_banner", [modeFn(info.mode)]);
+    if (info.mode !== "ffa") {
+      var mem = function (t) { return function (l) { var n = []; G.slots.forEach(function (s, i) { if (info.team[i] === t) n.push(BP.Game.label(s)(l)); }); return n.join(", "); }; };
+      BP.UI.sayAll("mg_teams_" + info.mode, [mem(0), mem(1)], "#ffe066");
+    }
     BP.UI.sayAll("mg_picks", [function (l) { return list.map(function (k) { return BP.tl(l, "mg_" + k); }).join(" / "); }], "#dddddd");
     // build the stage while the roulette spins (far away from the board)
     BP.Arena.begin();
@@ -360,7 +380,8 @@ BP.MG = {
     BP.Cam.release(pid);
     BP.call("clearInventory", pid);
     (g.items || []).forEach(function (it) {
-      var name = it[0] === "WOOL" ? BP.MG.WOOL_ITEM[a.i] : it[0];
+      var name = it[0] === "WOOL" ? BP.MG.WOOL_ITEM[a.i] : (it[0] === "TWOOL" ? BP.MG.TWOOL_ITEM[BP.MG.cur.st.team[a.i]] : it[0]);
+      if (it[2] !== undefined && BP.MG.cur.st.team[a.i] !== it[2]) return; // item for one team only
       BP.call("giveItem", pid, name, it[1] || 1);
     });
     var o = g.opts || {};
@@ -452,7 +473,7 @@ BP.MG = {
       a = st.a[i];
       if (!a.cpu || !a.alive) continue;
       a.mx = 0; a.mz = 0; a.jump = false;
-      if (g.cpu) g.cpu(st, a, dt);
+      if (g.cpu && !(BP.now < (a.ai.kbT || 0))) g.cpu(st, a, dt); // staggered right after a hit
       if (!a.free) this.physics(a, dt, g);
     }
     if (c.over) return;
@@ -524,6 +545,98 @@ BP.MG = {
   },
 
   // ---- helpers for games ----
+  // ---- teams ----
+  teamName: function (st, t, lang) {
+    if (st.mode === "1v3") return BP.tl(lang, t === 0 ? "mg_team_solo" : "mg_team_trio");
+    return BP.tl(lang, t === 0 ? "mg_team_blue" : "mg_team_red");
+  },
+  // nearest opponent (anyone in FFA, the other team otherwise)
+  foe: function (st, a) { return this.nearest(st, a, function (b) { return st.mode === "ffa" || st.team[b.i] !== st.team[a.i]; }); },
+  specPos: function (a) { var S = BP.Arena.SPEC; return [S[0] + 0.5 + (a.i - 1.5), S[1] + 0.05, S[2] + 0.5]; },
+  enemies: function (st, a) { return st.a.filter(function (b) { return b.alive && !b.done && st.team[b.i] !== st.team[a.i]; }); },
+  mates: function (st, a) { return st.a.filter(function (b) { return b !== a && st.team[b.i] === st.team[a.i]; }); },
+  members: function (st, t) { return st.a.filter(function (b) { return st.team[b.i] === t; }); },
+  // place inside the team: 0, 1 (2v2) or 0..2 (trio)
+  teamIdx: function (st, a) { return this.members(st, st.team[a.i]).indexOf(a); },
+  solo: function (st) { return this.members(st, 0)[0]; },
+  // scores that make team t win (-1 = draw)
+  winTeam: function (st, t) {
+    if (t >= 0) BP.UI.bigAll("mg_team_win", [function (l) { return BP.MG.teamName(st, t, l); }]);
+    return st.a.map(function (a) { return t < 0 ? 0 : (st.team[a.i] === t ? 1 : 0); });
+  },
+  // team with more players still in (draw on a tie)
+  teamSurvive: function (st) {
+    var n = [0, 0];
+    st.a.forEach(function (a) { if (a.alive) n[st.team[a.i]]++; });
+    return this.winTeam(st, n[0] > n[1] ? 0 : (n[1] > n[0] ? 1 : -1));
+  },
+  // team totals of a.score -> winner
+  teamTotals: function (st) {
+    var n = [0, 0];
+    st.a.forEach(function (a) { n[st.team[a.i]] += a.score; });
+    return n;
+  },
+  teamByTotal: function (st) { var n = this.teamTotals(st); return this.winTeam(st, n[0] > n[1] ? 0 : (n[1] > n[0] ? 1 : -1)); },
+  teamLine: function (st, lang) {
+    var n = this.teamTotals(st);
+    return this.teamName(st, 0, lang) + " " + n[0] + "  -  " + n[1] + " " + this.teamName(st, 1, lang);
+  },
+  // ---- minigame mobs (simulated chasers with a mob / statue body) ----
+  MOB: { key: "mgmob", mobs: ["Draugr Zombie", "Draugr Skeleton", "Wolf"], block: "GREEN", color: "#60c060" },
+  mobAdd: function (st, x, z, y) {
+    var V = st.vars, m = { k: (V.mobN = (V.mobN || 0) + 1), x: x, y: y || 0, z: z, t: 0, alive: true };
+    (V.mobs || (V.mobs = [])).push(m);
+    BP.Mesh.piece("mg:mob:" + m.k, this.MOB, BP.Arena.w(m.x, m.y, m.z), null, "mg", { text: "!", color: "#ff5050" });
+    return m;
+  },
+  mobRemove: function (st, m) {
+    m.alive = false;
+    BP.Mesh.remove("mg:mob:" + m.k);
+    st.vars.mobs = st.vars.mobs.filter(function (q) { return q !== m; });
+  },
+  mobStep: function (m, tx, tz, sp, dt, lim) {
+    var dx = tx - m.x, dz = tz - m.z, d = Math.sqrt(dx * dx + dz * dz) || 1, s = Math.min(d, sp * dt);
+    m.x = BP.clamp(m.x + dx / d * s, -lim, lim); m.z = BP.clamp(m.z + dz / d * s, -lim, lim);
+    if (BP.now - m.t > 100) { m.t = BP.now; BP.Mesh.movePiece("mg:mob:" + m.k, BP.Arena.w(m.x, m.y, m.z)); }
+    return d;
+  },
+  // ray (local) passes close to a point?
+  rayNear: function (ray, p, len, r) {
+    var o = ray.o, d = ray.d, px = p[0] - o[0], py = p[1] - o[1], pz = p[2] - o[2];
+    var t = px * d[0] + py * d[1] + pz * d[2];
+    if (t < 0 || t > len) return -1;
+    var qx = px - d[0] * t, qy = py - d[1] * t, qz = pz - d[2] * t;
+    return qx * qx + qy * qy + qz * qz < r * r ? t : -1;
+  },
+  // nothing solid between two local points
+  los: function (p, q) {
+    var dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2], L = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+    var hit = BP.Arena.raySolid(p, [dx / L, dy / L, dz / L], L - 0.6);
+    return !hit;
+  },
+  // warning ring + falling rock, then boom(x, z) (meteor style)
+  strike: function (st, x, z, ms, r, boom) {
+    var V = st.vars, id = (V.stN = (V.stN || 0) + 1), cells = [], R = BP.Arena, cx = Math.floor(x), cz = Math.floor(z), Rr = Math.ceil(r);
+    for (var dx = -Rr; dx <= Rr; dx++) for (var dz = -Rr; dz <= Rr; dz++) if (dx * dx + dz * dz <= r * r + 0.5 && R.solid(cx + dx, -1, cz + dz)) cells.push([cx + dx, 0, cz + dz, "CP_RED"]);
+    R.group("warn" + id, cells);
+    (V.strikes || (V.strikes = [])).push({ id: id, x: cx + 0.5, z: cz + 0.5, t: BP.now + ms, ms: ms, boom: boom });
+  },
+  tickStrikes: function (st) {
+    var V = st.vars, R = BP.Arena;
+    if (!V.strikes) return;
+    V.strikes = V.strikes.filter(function (m) {
+      var left = m.t - BP.now, cx = Math.floor(m.x), cz = Math.floor(m.z);
+      if (left > 0) {
+        var h = Math.max(1, Math.floor(left / m.ms * 14));
+        R.group("rock" + m.id, left < m.ms * 0.55 ? [[cx, h, cz, "MAGMA"], [cx - 1, h, cz, "MAGMA"], [cx, h, cz - 1, "MAGMA"], [cx - 1, h, cz - 1, "MAGMA"]] : []);
+        return true;
+      }
+      R.group("rock" + m.id, []); R.group("warn" + m.id, []);
+      BP.MG.sound("hit3", 0.6, 0.7);
+      m.boom(m.x, m.z);
+      return false;
+    });
+  },
   others: function (st, a) { return st.a.filter(function (b) { return b !== a && b.alive && !b.done; }); },
   dist: function (a, b) { var dx = a.x - b.x, dz = a.z - b.z; return Math.sqrt(dx * dx + dz * dz); },
   nearest: function (st, a, filter) {
@@ -560,7 +673,7 @@ BP.MG = {
   push: function (b, fx, fz, power, up) {
     var dx = b.x - fx, dz = b.z - fz, d = Math.sqrt(dx * dx + dz * dz) || 1;
     dx /= d; dz /= d;
-    if (b.cpu) { b.kx = dx * power * 0.9; b.kz = dz * power * 0.9; if (b.ground) { b.vy = up || 4; b.ground = false; } return; }
+    if (b.cpu) { b.ai.kbT = BP.now + 300; b.kx = dx * power * 0.9; b.kz = dz * power * 0.9; if (b.ground) { b.vy = up || 4; b.ground = false; } return; }
     var ok = BP.has("applyImpulse") && BP.call("applyImpulse", b.pid, dx * power, up || 4, dz * power) !== undefined;
     if (!ok && BP.has("setVelocity")) ok = BP.call("setVelocity", b.pid, dx * power, up || 4, dz * power) !== undefined;
     if (!ok && !BP.has("applyImpulse") && !BP.has("setVelocity")) {
@@ -611,7 +724,7 @@ BP.MG = {
     if (!alt && hit.actor) this.melee(a, hit.actor);
   },
   aim: function (st, a, x, y, z, eid, reach) {
-    var R = BP.Arena, hit = { cell: null, actor: null, ray: null };
+    var R = BP.Arena, hit = { cell: null, actor: null, ray: null, eid: eid };
     var f = BP.call("getPlayerFacingInfo", a.pid);
     if (f && f.camPos && f.dir) hit.ray = { o: [f.camPos[0] - R.A[0], f.camPos[1] - R.A[1], f.camPos[2] - R.A[2]], d: f.dir };
     if (typeof x === "number" && typeof y === "number" && typeof z === "number" && isFinite(x)) {
@@ -810,7 +923,8 @@ BP.MG = {
     }
     if (c.phase === "count") return BP.tl(lang, "mg_rules_" + c.key);
     var st = c.st, a = slot ? st.a[slot.idx] : null, s = "";
-    if (c.phase === "go") s = BP.tl(lang, "time_left", [this.timeLeft(st)]) + "   ";
+    if (a && st.mode !== "ffa") s += BP.tl(lang, "mg_you_team", [this.teamName(st, st.team[a.i], lang)]) + "   ";
+    if (c.phase === "go") s += BP.tl(lang, "time_left", [this.timeLeft(st)]) + "   ";
     if (a && !a.alive) s += BP.tl(lang, "mg_spectating") + "   ";
     if (c.g.info) { try { s += c.g.info(st, lang, a); } catch (e) { BP.err("mg.info", e); } }
     return s;

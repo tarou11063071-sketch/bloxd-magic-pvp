@@ -3,8 +3,8 @@
 Bloxd Party is a 4-player party board game (dice, stars, items, minigames). It runs as one
 Bloxd.io **World Code** script. Step 1 = base system. Step 2 = every tile kind, 6 voted boards with
 their own gimmicks, 16 items, bonus stars. Step 3 = B key menu (shop UI), tilted party camera,
-3D command menu (mesh panels), detailed scenery on all 6 boards. Step 4 = minigame engine + the 20 free-for-all
-action minigames (`src/minigames/`); the 2vs2 (10) and 1vs3 (10) games come next.
+3D command menu (mesh panels), detailed scenery on all 6 boards. Step 4 = minigame engine + 40 action minigames
+(`src/minigames/`: 20 free-for-all, 10 2vs2, 10 1vs3).
 
 ## Build / test
 
@@ -12,7 +12,7 @@ action minigames (`src/minigames/`); the 2vs2 (10) and 1vs3 (10) games come next
 node build.js            # src/*.js -> dist_world_code.js (light minify) + syntax check + emoji check
 node build.js --pretty   # same, keeps formatting (debugging)
 node build.js --terser   # strong minify (run `npm install` once first)
-node test/sim.js [turns] # every FFA minigame forced once, real block names, layout + camera rules, a full game on every board (all PASS)
+node test/sim.js [turns] # all 40 minigames forced once, real block names, layout + camera rules, a full game on every board (all PASS)
 npm test                 # build + sim
 ```
 
@@ -37,6 +37,8 @@ Paste the whole `dist_world_code.js` into the World Code editor. Never edit the 
 | `src/13_stage_art.js` | `BP.Art` helpers and the `decor` + shop `icon` of each of the 6 boards |
 | `src/minigames/00_mg_core.js` | `BP.Arena` (minigame stage: builder, runtime `set` / `fill` / `group`, full delete), `BP.MG` (format decision, 7-pick roulette, warp, countdown, actors + CPU physics, input, results, teardown), `BP.addText` |
 | `src/minigames/01_ffa_20.js` | the 20 free-for-all minigames and their text |
+| `src/minigames/02_2v2_10.js` | the 10 tag (2vs2) minigames (`st.team`: 0 = blue, 1 = red) |
+| `src/minigames/03_1v3_10.js` | the 10 asymmetric (1vs3) minigames (`st.team`: 0 = solo, 1 = the three) |
 
 Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + build board) -> Flow.start
 -> round (roundStart hook) -> turnOf (Dice) -> Move (branch / door / pass events) -> Events.land -> endTurn
@@ -116,7 +118,7 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 ## Minigames (`src/minigames/`)
 
 - After the 4 turns of a round, each slot's landing space gives a colour (`MG.colorOf`: blue-ish / red-ish, others random):
-  all the same = FFA, 2+2 = 2vs2, 1+3 = 1vs3. A format with no games yet falls back to FFA. VS spaces always use FFA.
+  all the same = FFA, 2+2 = 2vs2, 1+3 = 1vs3 (the odd colour out plays solo). VS spaces always use FFA.
 - `MG.pickList`: up to 7 games of the format not played yet in this match (`MG.played`, reset by `Flow.start` / `toLobby`;
   a format's list resets only when it is used up). The roulette (about 2.5 s, `uiClick` ticks, `levelup`) lands on the pick,
   rules show 2 s, then everybody warps. Stage = `Arena.origin()` (east of the board area, never on the board).
@@ -128,7 +130,10 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
   only with `Arena.set` / `fill` / `group`. CPUs: `cpu(st, a, dt)` sets `a.mx` / `a.mz` / `a.jump` (core physics) or moves the
   actor itself with `a.free = true`. Humans are read from `getPosition`; clicks use the engine block coords, else a ray from
   `getPlayerFacingInfo`. Knockback uses `applyImpulse` (fallbacks `setVelocity`, `setPosition`).
-- Payout FFA: 10 / 6 / 3 / 0 by rank (ties share). Teams: winners 10, draw 3.
+- Payout FFA: 10 / 6 / 3 / 0 by rank (ties share). Teams: winners 10, draw 3. Team games return `M.winTeam(st, t)` /
+  `M.teamByTotal` / `M.teamSurvive`. Shared helpers: `M.foe`, `M.mates`, `M.members`, `M.solo`, `M.mobAdd` / `mobStep`
+  (chaser mobs), `M.strike` / `tickStrikes` (warning ring + meteor), `M.los`, `M.rayNear`. Items `[name, n, team]` go to one
+  team only; `"TWOOL"` = team wool. A CPU hit by `M.push` is staggered for 0.3 s.
 - Extra callbacks: `onPlayerDamagingOtherPlayer` / `onPlayerDamagingMeshEntity` (melee), `onPlayerUsedThrowable` (snowballs
   followed every tick), `onPlayerChangeBlock` (allowed only when the running game says so, tracked for deletion),
   `onPlayerReceivingKnockback` (0 during minigames: games apply their own).

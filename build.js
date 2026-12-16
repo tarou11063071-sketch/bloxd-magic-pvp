@@ -23,7 +23,9 @@ const ORDER = [
   "09_items.js",
   "10_events.js", "11_view_ui.js", "12_deco_kit.js", "13_stage_art.js",
   "minigames/00_mg_core.js",
-  "minigames/01_ffa_20.js"
+  "minigames/01_ffa_20.js",
+  "minigames/02_2v2_10.js",
+  "minigames/03_1v3_10.js"
 ];
 const pretty = process.argv.includes("--pretty");
 const useTerser = process.argv.includes("--terser");

@@ -316,7 +316,8 @@ function runGame(label, stageNo, humans, opts) {
     const c = BP.MG.cur;
     if (c.list.length > 7) mgProblems.push("roulette list > 7");
     if (Object.keys(before).length < BP.MG.pools[c.mode].length && c.list.some((k) => before[k])) mgProblems.push("roulette offered a played game");
-    if (mgKeys.indexOf(c.key) >= 0 && mgKeys.length < BP.MG.pools.ffa.length) mgProblems.push("repeated minigame " + c.key);
+    const sameMode = mgKeys.filter((k) => BP.MG.games[k].mode === c.mode);
+    if (sameMode.indexOf(c.key) >= 0 && sameMode.length < BP.MG.pools[c.mode].length) mgProblems.push("repeated minigame " + c.key);
     mgKeys.push(c.key);
   };
   while (guard++ < 400000) {
@@ -394,8 +395,12 @@ function minigameSuite() {
   ["ffa", "2v2", "1v3"].forEach((m) => BP.MG.pools[m].forEach((k) => ["ja", "en"].forEach((l) => {
     ["mg_" + k, "mg_rules_" + k].forEach((key) => { if (BP.I18N[l][key] === undefined) problems.push("text " + l + ":" + key); });
   })));
-  if (BP.MG.pools.ffa.length !== 20) problems.push("FFA pool has " + BP.MG.pools.ffa.length + " games");
-  for (const key of BP.MG.pools.ffa) {
+  const want = { ffa: 20, "2v2": 10, "1v3": 10 };
+  for (const m in want) if (BP.MG.pools[m].length !== want[m]) problems.push(m + " pool has " + BP.MG.pools[m].length + " games");
+  const all = [];
+  ["ffa", "2v2", "1v3"].forEach((m) => BP.MG.pools[m].forEach((k) => all.push([m, k])));
+  let n1v3 = 0;
+  for (const [mode, key] of all) {
     const { W, ctx, BP } = boot({});
     W.players.set("p0", { name: "Tester", pos: [100.5, 40, -50.5] });
     ctx.onPlayerJoin("p0", false);
@@ -410,9 +415,13 @@ function minigameSuite() {
     if (BP.G.phase !== "play") { problems.push(key + ": board did not start"); continue; }
     BP.Sched.clear(); BP.Menu.clear(); BP.Dice.reset();
     BP.MG.pickList = () => [key];
+    // landing colours that give this format (1v3: the human is solo every other game)
+    const cols = mode === "ffa" ? ["blue", "blue", "blue", "blue"] : (mode === "2v2" ? ["blue", "red", "blue", "red"] : (n1v3++ % 2 ? ["blue", "red", "red", "red"] : ["red", "blue", "red", "red"]));
+    BP.G.slots.forEach((sl, i) => { sl.mgColor = cols[i]; });
     let done = false, sawGo = false, goT = 0, endT = 0, peak = 0;
     const coins0 = BP.G.slots.map((s) => s.coins);
     BP.MG.run(() => { done = true; });
+    if (BP.MG.cur.mode !== mode) problems.push(key + ": format " + BP.MG.cur.mode + " instead of " + mode);
     const p0 = W.players.get("p0");
     for (let i = 0; i < 2400 && !done; i++) {
       step(1);
@@ -450,7 +459,7 @@ function minigameSuite() {
     if (BP.G.phase !== "play") err.push("phase after = " + BP.G.phase);
     if (W.players.get("p0").cam && W.players.get("p0").cam.mode !== "fixed") err.push("board camera not restored");
     err.forEach((e) => problems.push(key + ": " + e));
-    rows.push(key + " " + secs + "s " + JSON.stringify(gained) + " peakEnts=" + peak + (err.length ? " FAIL" : ""));
+    rows.push(mode + " " + key + " " + secs + "s " + JSON.stringify(gained) + " peakEnts=" + peak + (err.length ? " FAIL" : ""));
   }
   return { problems, rows };
 }
@@ -459,7 +468,7 @@ let allOk = true;
 const suite = minigameSuite();
 suite.rows.forEach((r) => console.log("MINIGAME " + r));
 if (suite.problems.length) { allOk = false; suite.problems.forEach((p) => console.log("FAIL minigame " + p)); }
-else console.log("PASS all " + suite.rows.length + " FFA minigames: start, finish, pay out, stage fully deleted");
+else console.log("PASS all " + suite.rows.length + " minigames (20 FFA + 10 2v2 + 10 1v3): start, finish, pay out, stage fully deleted");
 const data = checkData();
 if (data.length) { allOk = false; data.forEach((p) => console.log("FAIL data " + p)); }
 else console.log("PASS every block name / icon / NPC skin is a real Bloxd name");

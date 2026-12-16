@@ -32,7 +32,7 @@ BP.BLOCKS.DIAMOND_ORE = ["Diamond Ore", "Light Blue Concrete"];
     click: function (st, a, alt, hit) { this.dig(hit.cell); },
     change: function (st, a, l, from, to) { if (to === "Air") this.dig(l); return false; },
     cpu: function (st, a, dt) {
-      var b = M.nearest(st, a), ai = a.ai;
+      var b = M.foe(st, a), ai = a.ai;
       if (!ai.wt || !M.floorAt(ai.wt[0], ai.wt[1])) ai.wt = null;
       M.wander(a, -8, -8, 8, 8, 3.6);
       if (b && M.dist(a, b) < 4.5 && cd(a, "dig", rnd(600, 1100) / skill(a))) {
@@ -60,7 +60,7 @@ BP.BLOCKS.DIAMOND_ORE = ["Diamond Ore", "Light Blue Concrete"];
       }
     },
     cpu: function (st, a) {
-      var b = M.nearest(st, a), d0 = Math.sqrt(a.x * a.x + a.z * a.z), lim = st.vars.melt ? 3 : 4.6;
+      var b = M.foe(st, a), d0 = Math.sqrt(a.x * a.x + a.z * a.z), lim = st.vars.melt ? 3 : 4.6;
       if (d0 > lim) { M.steer(a, 0, 0, 4.2); return; }
       if (!b) return;
       M.steer(a, b.x, b.z, 3.4 + skill(a));
