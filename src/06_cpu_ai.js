@@ -121,9 +121,6 @@ BP.AI = {
       if (rich.coins >= 3) return { mode: "coins", target: rich };
     }
     return null;
-  },
-
-  // Mini games
-  rushTarget: function () { return BP.rand(22, 42); },
-  box: function () { return BP.rand(0, 3); }
+  }
+  // minigame behaviour lives in each game (cpu(st, a, dt) in src/minigames/)
 };

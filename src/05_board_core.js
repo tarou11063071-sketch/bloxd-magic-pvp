@@ -610,151 +610,7 @@ BP.Roulette = {
   }
 };
 
-// --------------------------------------------------------------------
-// Mini games (registry). After every full round, and on VS tiles.
-// game: { key, start(st), tick(st), input(st, slot, alt), lower(st, lang, mine) }
-// --------------------------------------------------------------------
-BP.MG = {
-  cur: null,
-  games: {},
-  pool: [],
-  register: function (g, inPool) { this.games[g.key] = g; if (inPool) this.pool.push(g.key); },
-  nameFn: function (key) { return function (lang) { return BP.tl(lang, "mg_" + key); }; },
-
-  // opt.pot (VS): winner(s) take the pot instead of the normal payout
-  run: function (done, opt) {
-    var G = BP.G;
-    G.phase = "minigame";
-    G.moveLeft = 0;
-    BP.Game.mark();
-    var key = this.pool.length ? BP.pick(this.pool) : "bonus";
-    this.cur = { g: this.games[key], key: key, st: { t0: BP.now }, done: done, over: false, pot: opt && opt.pot };
-    G.status = ["st_minigame", [this.nameFn(key)]];
-    BP.UI.bigAll(opt && opt.pot ? "vs_banner" : "mg_banner", [this.nameFn(key)]);
-    BP.UI.sayAll("mg_rules_" + key, [], "#aaddff");
-    var cur = this.cur;
-    BP.Sched.after(2500, function () {
-      if (BP.MG.cur !== cur) return;
-      try { cur.g.start(cur.st); } catch (e) { BP.err("mg.start", e); BP.MG.finish([5, 5, 5, 5], true); }
-    });
-  },
-  finish: function (gains, noWins) {
-    var cur = this.cur;
-    if (!cur || cur.over) return;
-    cur.over = true;
-    var S = BP.G.slots, best = 0, i;
-    for (i = 0; i < S.length; i++) best = Math.max(best, gains[i] || 0);
-    if (cur.pot) {
-      var winners = S.filter(function (s, k) { return best > 0 && (gains[k] || 0) === best; });
-      if (!winners.length) winners = S.slice();
-      var share = Math.floor(cur.pot / winners.length);
-      gains = S.map(function (s) { return winners.indexOf(s) >= 0 ? share : 0; });
-      BP.UI.sayAll("vs_result", [function (l) { return winners.map(function (w) { return BP.Game.label(w)(l); }).join(" / "); }, share], "#ffa040");
-    }
-    for (i = 0; i < S.length; i++) {
-      var g = gains[i] || 0;
-      BP.Game.addCoins(S[i], g);
-      BP.UI.sayAll("mg_gain", [BP.Game.label(S[i]), g], BP.SLOT_COLORS[i]);
-    }
-    if (!noWins && best > 0) {
-      for (i = 0; i < S.length; i++) if ((gains[i] || 0) === Math.max.apply(null, gains)) {
-        S[i].mgWins++;
-        BP.UI.bigAll("mg_winner", [BP.Game.label(S[i])]);
-      }
-    }
-    BP.Game.mark();
-    BP.Sched.after(3000, function () {
-      if (BP.MG.cur !== cur) return;
-      BP.MG.cur = null;
-      BP.G.phase = "play";
-      cur.done();
-    });
-  },
-  input: function (slot, alt) {
-    var c = this.cur;
-    if (c && !c.over && c.g.input) { try { c.g.input(c.st, slot, alt); } catch (e) { BP.err("mg.input", e); } }
-  },
-  tick: function () {
-    var c = this.cur;
-    if (c && !c.over && c.g.tick) { try { c.g.tick(c.st); } catch (e) { BP.err("mg.tick", e); } }
-  },
-  upper: function (lang) { return this.cur ? BP.tl(lang, "mg_" + this.cur.key) : ""; },
-  lower: function (lang, mine) {
-    var c = this.cur;
-    if (!c) return "";
-    if (c.g.lower) { try { return c.g.lower(c.st, lang, mine); } catch (e) { BP.err("mg.lower", e); } }
-    return BP.tl(lang, "mg_rules_" + c.key);
-  },
-  payout: function (scores, table) {
-    var gains = [];
-    for (var i = 0; i < scores.length; i++) {
-      var better = 0;
-      for (var j = 0; j < scores.length; j++) if (scores[j] > scores[i]) better++;
-      gains.push(table[better] || 0);
-    }
-    return gains;
-  }
-};
-
-// Click Rush: click as fast as you can for 6 seconds.
-BP.MG.register({
-  key: "rush",
-  start: function (st) {
-    st.count = [0, 0, 0, 0];
-    st.target = BP.G.slots.map(function (s) { return s.cpu ? BP.AI.rushTarget() : 0; });
-    st.phase = "ready";
-    [3, 2, 1].forEach(function (n, k) { BP.Sched.after(k * 900, function () { BP.UI.bigAll("count_n", [n]); }); });
-    BP.Sched.after(2700, function () { st.phase = "go"; st.goT = BP.now; BP.UI.bigAll("count_go", []); });
-    BP.Sched.after(2700 + 6000, function () { st.phase = "end"; BP.MG.finish(BP.MG.payout(st.count, [10, 5, 2, 0])); });
-  },
-  tick: function (st) {
-    if (st.phase !== "go") return;
-    var S = BP.G.slots, f = Math.min(1, (BP.now - st.goT) / 6000);
-    for (var i = 0; i < S.length; i++) if (S[i].cpu) st.count[i] = Math.max(st.count[i], Math.floor(st.target[i] * f));
-  },
-  input: function (st, slot) { if (st.phase === "go" && !slot.cpu) st.count[slot.idx]++; },
-  lower: function (st, lang) {
-    if (st.phase !== "go") return BP.tl(lang, "mg_rules_rush");
-    var left = Math.max(0, Math.ceil((6000 - (BP.now - st.goT)) / 1000)), parts = [];
-    for (var i = 0; i < BP.G.slots.length; i++) parts.push("P" + (i + 1) + ":" + st.count[i]);
-    return BP.tl(lang, "time_left", [left]) + "  " + parts.join("  ");
-  }
-}, true);
-
-// Lucky Box: pick one of 4 boxes; coins hidden inside.
-BP.MG.register({
-  key: "boxes",
-  start: function (st) {
-    st.vals = BP.shuffle([10, 5, 2, 0]);
-    st.picks = {};
-    var S = BP.G.slots;
-    var check = function () {
-      if (Object.keys(st.picks).length < S.length || st.revealed) return;
-      st.revealed = true;
-      BP.Sched.after(800, function () {
-        BP.UI.sayAll("box_reveal", [st.vals[0], st.vals[1], st.vals[2], st.vals[3]], "#ffe066");
-        var gains = S.map(function (s) { return st.vals[st.picks[s.idx]]; });
-        BP.Sched.after(1200, function () { BP.MG.finish(gains); });
-      });
-    };
-    S.forEach(function (s) {
-      BP.Menu.open(s, {
-        title: ["menu_box"], timeout: 12000,
-        opts: [0, 1, 2, 3].map(function (b) { return { v: b, label: ["box_name", ["ABCD".charAt(b)]] }; }),
-        def: BP.rand(0, 3),
-        cpu: function () { return BP.AI.box(); },
-        onPick: function (b) { st.picks[s.idx] = b; check(); }
-      });
-    });
-  },
-  lower: function (st, lang) { return BP.tl(lang, "box_wait", [Object.keys(st.picks || {}).length, BP.G.slots.length]); }
-}, true);
-
-// Coin Bonus: fallback, everybody gets 5.
-BP.MG.register({
-  key: "bonus",
-  start: function () { BP.Sched.after(500, function () { BP.MG.finish([5, 5, 5, 5], true); }); }
-}, false);
+// Mini games: BP.MG lives in src/minigames/00_mg_core.js (arena, roulette, 40 games).
 
 // --------------------------------------------------------------------
 // Results: 2-3 random bonus stars out of 5, ranking, winner podium.
@@ -898,6 +754,7 @@ BP.Flow = {
     G.maxTurns = L.turns;
     G.turn = 1; G.cur = 0; G.active = -1; G.moveLeft = 0; G.sub = null; G.st = {};
     G.order = BP.shuffle([0, 1, 2, 3]);
+    BP.MG.played = {};
     G.phase = "play";
     BP.Game.mark();
     for (i = 0; i < G.slots.length; i++) {
@@ -965,6 +822,7 @@ BP.Flow = {
 
   land: function (slot) {
     BP.G.moveLeft = 0;
+    slot.mgColor = BP.MG.colorOf(BP.Board.kindAt(slot.tile));
     slot.reverse = false;
     BP.Events.land(slot, function () {
       BP.Sched.after(1200, function () { BP.Flow.endTurn(); });
@@ -1001,7 +859,8 @@ BP.Flow = {
     BP.Sched.clear();
     BP.Menu.clear();
     BP.Dice.reset();
-    BP.MG.cur = null;
+    BP.MG.abort();
+    BP.MG.played = {};
     if (BP.Board.stage) BP.gim("cleanup");
     BP.Board.clearStars();
     BP.Board.traps = {};
@@ -1040,7 +899,7 @@ BP.Flow = {
       BP.Game.mark();
       if (G.phase === "building") { if (!BP.World.busy()) this.start(); return; }
       BP.Sched.clear(); BP.Menu.clear(); BP.Dice.reset();
-      if (G.phase === "minigame") { BP.MG.cur = null; G.phase = "play"; this.endRound(); }
+      if (G.phase === "minigame") { BP.MG.abort(); G.phase = "play"; this.endRound(); }
       else {
         var act = BP.Game.activeSlot();
         if (act) BP.Game.placePiece(act);
@@ -1061,7 +920,7 @@ BP.Flow = {
           var sp = BP.Lobby.spawnPos();
           BP.call("setPosition", ps[i], sp[0], sp[1], sp[2]);
         }
-      } else if (BP.Cam.pos && pos[1] < BP.Cam.pos[1] - 4) {
+      } else if (BP.Cam.pos && !BP.MG.cur && pos[1] < BP.Cam.pos[1] - 4) {
         BP.Cam.place(ps[i]);
       }
     }

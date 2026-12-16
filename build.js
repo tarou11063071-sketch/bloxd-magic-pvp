@@ -21,7 +21,9 @@ const ORDER = [
   "07_main.js",
   "08_stages.js",
   "09_items.js",
-  "10_events.js", "11_view_ui.js", "12_deco_kit.js", "13_stage_art.js"
+  "10_events.js", "11_view_ui.js", "12_deco_kit.js", "13_stage_art.js",
+  "minigames/00_mg_core.js",
+  "minigames/01_ffa_20.js"
 ];
 const pretty = process.argv.includes("--pretty");
 const useTerser = process.argv.includes("--terser");
@@ -32,7 +34,9 @@ function fail(msg) {
 }
 
 // warn about files in src/ that are not part of the build order
-const extra = fs.readdirSync(SRC).filter((f) => f.endsWith(".js") && !ORDER.includes(f));
+const listJs = (dir, pre) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) =>
+  d.isDirectory() ? listJs(path.join(dir, d.name), pre + d.name + "/") : (d.name.endsWith(".js") ? [pre + d.name] : []));
+const extra = listJs(SRC, "").filter((f) => !ORDER.includes(f));
 if (extra.length) console.warn("warning: not in build order: " + extra.join(", "));
 
 let parts = [];

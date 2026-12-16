@@ -21,6 +21,9 @@ KNOWN_BLOCKS.add("Air");
 const KNOWN_ITEMS = readList("bloxd_item_names.txt");
 const KNOWN_MOBS = new Set(["Wolf", "Bear", "Cave Golem", "Frost Golem", "Stag", "Deer", "Draugr Knight", "Draugr Zombie", "Draugr Skeleton", "Pig", "Cow", "Sheep", "Slime"]);
 const MESH_TYPES = new Set(["Box", "BloxdBlock", "Person"]);
+// sound names used by the minigames (all from the official SOUNDS_AND_MUSIC list)
+const KNOWN_SOUNDS = new Set(["uiClick", "levelup", "hit1", "hit2", "hit3", "indicatorTick", "coinsDrop", "successfulBowHit", "whistle",
+  "game_start_countdown_01", "game_start_countdown_02", "game_start_countdown_03", "game_start_countdown_final"]);
 const NPC_SKINS = new Set(["chef", "farmer", "general", "wizard", "trader", "trader_black", "piggy_banker", "portal_mage"]);
 
 function makeWorld(opts) {
@@ -108,7 +111,29 @@ function makeWorld(opts) {
       if (!KNOWN_ITEMS.has(item.image) && !KNOWN_BLOCKS.has(item.image)) fail("shop image is not a real item: " + item.image);
       shop.set(pid + "|" + cat + "|" + key, item);
     },
-    openShop: (pid, toggle, cat) => { if (!players.has(pid)) fail("openShop: no player"); players.get(pid).shopOpen = cat; }
+    openShop: (pid, toggle, cat) => { if (!players.has(pid)) fail("openShop: no player"); players.get(pid).shopOpen = cat; },
+    // minigame APIs
+    getPlayerFacingInfo: (pid) => {
+      const p = players.get(pid);
+      if (!p) throw new Error("no player " + pid);
+      const a = Math.random() * Math.PI * 2, e = -0.2 - Math.random() * 0.9, c = Math.cos(e);
+      return { camPos: [p.pos[0], p.pos[1] + 1.6, p.pos[2]], dir: [Math.cos(a) * c, Math.sin(e), Math.sin(a) * c], angleDir: {}, moveHeading: 0 };
+    },
+    applyImpulse: (id, x, y, z) => { if (!entExists(id)) fail("impulse: no entity " + id); if (![x, y, z].every(isFinite)) fail("bad impulse"); },
+    setVelocity: (id, x, y, z) => { if (!entExists(id)) fail("velocity: no entity " + id); },
+    giveItem: (pid, name, n) => {
+      if (!players.has(pid)) fail("giveItem: no player");
+      if (!KNOWN_ITEMS.has(name) && !KNOWN_BLOCKS.has(name)) fail("giveItem: unknown item " + name);
+      const inv = players.get(pid).inv || (players.get(pid).inv = {});
+      inv[name] = (inv[name] || 0) + (n || 1);
+      return n;
+    },
+    clearInventory: (pid) => { if (!players.has(pid)) fail("clearInventory: no player"); players.get(pid).inv = {}; },
+    playSound: (pid, name, vol, rate) => {
+      if (!players.has(pid)) fail("playSound: no player");
+      if (!KNOWN_SOUNDS.has(name)) fail("unknown sound " + name);
+      if (!(vol >= 0 && vol <= 1) || !(rate >= 0.5 && rate <= 4)) fail("bad sound volume/rate " + vol + " " + rate);
+    }
   };
   return { api, blocks, ents, players, shop, log };
 }
@@ -283,6 +308,17 @@ function runGame(label, stageNo, humans, opts) {
   const allItems = BP.ITEMS.map((i) => i.key);
 
   let maxEnts = 0, sawResults = false, minigames = 0, lastPhase = "", guard = 0, sawMenuPanels = false;
+  const mgKeys = [], mgProblems = [];
+  const origRun = BP.MG.run.bind(BP.MG);
+  BP.MG.run = function (done, o) {
+    const before = Object.assign({}, BP.MG.played);
+    origRun(done, o);
+    const c = BP.MG.cur;
+    if (c.list.length > 7) mgProblems.push("roulette list > 7");
+    if (Object.keys(before).length < BP.MG.pools[c.mode].length && c.list.some((k) => before[k])) mgProblems.push("roulette offered a played game");
+    if (mgKeys.indexOf(c.key) >= 0 && mgKeys.length < BP.MG.pools.ffa.length) mgProblems.push("repeated minigame " + c.key);
+    mgKeys.push(c.key);
+  };
   while (guard++ < 400000) {
     step(1);
     if (BP.G.phase !== lastPhase) { if (BP.G.phase === "minigame") minigames++; lastPhase = BP.G.phase; }
@@ -316,6 +352,7 @@ function runGame(label, stageNo, humans, opts) {
       if (p[0] >= O[0] + a0 && p[0] <= O[0] + a1 && p[2] >= O[2] + a0 && p[2] <= O[2] + a1 && p[1] >= O[1] - 14) boardLeft++;
     }
   }
+  const arenaLeft = countArena(W, BP);
   const missing = Object.keys(BP.missingKeys);
   // after the game only lobby entities may remain (host NPC + previews), all tracked by Mesh
   const leftovers = [];
@@ -328,15 +365,101 @@ function runGame(label, stageNo, humans, opts) {
     apiErrors: W.log.apiErrors.slice(0, 5), missingI18n: missing,
     roundMinigames: BP.G.phase === "lobby" ? minigames : -1, entitiesPeak: maxEnts, entitiesAfter: W.ents.size, untracked: leftovers.length,
     boardBlocksAfter: boardLeft, gameEntsAfter: gameEnts, blockMeshesAfter: blockMeshes, badBlockAttempts: W.log.badBlock, badNames: Object.keys(W.log.badNames || {}),
-    menuPanels: sawMenuPanels, finalPhase: BP.G.phase
+    menuPanels: sawMenuPanels, finalPhase: BP.G.phase, minigamesPlayed: mgKeys.length, arenaBlocksAfter: arenaLeft, mgProblems
   };
   const ok = sawResults && BP.G.phase === "lobby" && BP.errors === 0 && missing.length === 0 && W.log.apiErrors.length === 0 &&
     W.log.badBlock === 0 && minigames >= TURNS && leftovers.length === 0 && boardLeft === 0 && gameEnts.length === 0 && blockMeshes.length === 0 &&
-    maxEnts <= 400 && (opts.noMeshEnts || sawMenuPanels);
+    maxEnts <= 400 && (opts.noMeshEnts || sawMenuPanels) && arenaLeft === 0 && mgProblems.length === 0;
   return { ok, result };
 }
 
+// blocks left in the minigame stage area (must be 0 after cleanup)
+function countArena(W, BP) {
+  const A = BP.Arena.A;
+  if (!A) return 0;
+  let n = 0;
+  for (const id of W.blocks.keys()) {
+    const q = id.split(",").map(Number);
+    if (q[0] >= A[0] - 40 && q[0] <= A[0] + 40 && q[2] >= A[2] - 20 && q[2] <= A[2] + 80 && q[1] >= A[1] - 30 && q[1] <= A[1] + 70) n++;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------- minigame suite
+// Forces every FFA minigame once (1 human with simple gravity + 3 CPUs) and
+// checks: it starts, ends by itself, pays coins, and the stage is fully deleted.
+function minigameSuite() {
+  const problems = [], rows = [];
+  const { BP } = boot({});
+  ["ffa", "2v2", "1v3"].forEach((m) => BP.MG.pools[m].forEach((k) => ["ja", "en"].forEach((l) => {
+    ["mg_" + k, "mg_rules_" + k].forEach((key) => { if (BP.I18N[l][key] === undefined) problems.push("text " + l + ":" + key); });
+  })));
+  if (BP.MG.pools.ffa.length !== 20) problems.push("FFA pool has " + BP.MG.pools.ffa.length + " games");
+  for (const key of BP.MG.pools.ffa) {
+    const { W, ctx, BP } = boot({});
+    W.players.set("p0", { name: "Tester", pos: [100.5, 40, -50.5] });
+    ctx.onPlayerJoin("p0", false);
+    let t = 0;
+    const step = (n) => { for (let i = 0; i < n; i++) { ctx.tick(50); t += 50; } };
+    step(100);
+    const buy = (cat, k) => ctx.onPlayerBoughtShopItem("p0", cat, k, W.shop.get("p0|" + cat + "|" + k), undefined);
+    ctx.onPlayerPressedButton("p0", "bp_menu");
+    buy("bp_start", "start");
+    buy("bp_stage", "s_" + BP.STAGE_ORDER[0]);
+    for (let i = 0; i < 4000 && BP.G.phase !== "play"; i++) step(1);
+    if (BP.G.phase !== "play") { problems.push(key + ": board did not start"); continue; }
+    BP.Sched.clear(); BP.Menu.clear(); BP.Dice.reset();
+    BP.MG.pickList = () => [key];
+    let done = false, sawGo = false, goT = 0, endT = 0, peak = 0;
+    const coins0 = BP.G.slots.map((s) => s.coins);
+    BP.MG.run(() => { done = true; });
+    const p0 = W.players.get("p0");
+    for (let i = 0; i < 2400 && !done; i++) {
+      step(1);
+      const c = BP.MG.cur;
+      if (c && c.phase === "go" && !sawGo) { sawGo = true; goT = t; }
+      if (c && c.phase === "end" && !endT) endT = t;
+      peak = Math.max(peak, W.ents.size);
+      // simple gravity for the human: fall while there is no block under the feet
+      const f = [Math.floor(p0.pos[0]), Math.floor(p0.pos[1] - 0.01) - 1, Math.floor(p0.pos[2])];
+      if (sawGo && !W.blocks.has(f.join(",")) && !W.blocks.has([f[0], f[1] + 1, f[2]].join(","))) p0.pos[1] -= 0.6;
+      if (t % 150 === 0) {
+        const alt = Math.random() < 0.3;
+        const c2 = BP.MG.cur, A = BP.Arena.A;
+        // sometimes click the block right under the feet (engine coords)
+        if (c2 && A && Math.random() < 0.4) ctx.onPlayerClick("p0", alt, Math.floor(p0.pos[0]), Math.floor(p0.pos[1]) - 1, Math.floor(p0.pos[2]), "Air", null);
+        else ctx.onPlayerClick("p0", alt, undefined, undefined, undefined, undefined, null);
+      }
+      if (t % 400 === 0 && sawGo) { p0.pos[0] += Math.random() - 0.5; p0.pos[2] += Math.random() * 0.8 - 0.2; }
+    }
+    for (let i = 0; i < 4000 && (BP.World.busy() || BP.Arena.clearing); i++) step(1);
+    const left = countArena(W, BP);
+    const gained = BP.G.slots.map((s, i) => s.coins - coins0[i]);
+    const mgEnts = Object.keys(BP.Mesh.pieces).filter((k) => k.indexOf("mg:") === 0).length + Object.keys(BP.Mesh.ents).filter((k) => k.indexOf("mg:") === 0).length;
+    const secs = endT && goT ? Math.round((endT - goT) / 1000) : -1;
+    const err = [];
+    if (!sawGo) err.push("never started");
+    if (!done) err.push("never finished");
+    if (BP.errors) err.push(BP.errors + " errors");
+    if (W.log.apiErrors.length) err.push("api: " + W.log.apiErrors.slice(0, 3).join("; "));
+    if (W.log.badBlock) err.push("bad blocks " + Object.keys(W.log.badNames || {}).join(","));
+    if (left) err.push(left + " stage blocks left");
+    if (mgEnts) err.push(mgEnts + " minigame entities left");
+    if (Object.keys(BP.missingKeys).length) err.push("missing text " + Object.keys(BP.missingKeys).join(","));
+    if (gained.every((g) => g === 0)) err.push("nobody got coins");
+    if (BP.G.phase !== "play") err.push("phase after = " + BP.G.phase);
+    if (W.players.get("p0").cam && W.players.get("p0").cam.mode !== "fixed") err.push("board camera not restored");
+    err.forEach((e) => problems.push(key + ": " + e));
+    rows.push(key + " " + secs + "s " + JSON.stringify(gained) + " peakEnts=" + peak + (err.length ? " FAIL" : ""));
+  }
+  return { problems, rows };
+}
+
 let allOk = true;
+const suite = minigameSuite();
+suite.rows.forEach((r) => console.log("MINIGAME " + r));
+if (suite.problems.length) { allOk = false; suite.problems.forEach((p) => console.log("FAIL minigame " + p)); }
+else console.log("PASS all " + suite.rows.length + " FFA minigames: start, finish, pay out, stage fully deleted");
 const data = checkData();
 if (data.length) { allOk = false; data.forEach((p) => console.log("FAIL data " + p)); }
 else console.log("PASS every block name / icon / NPC skin is a real Bloxd name");

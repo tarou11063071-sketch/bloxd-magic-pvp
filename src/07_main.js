@@ -6,7 +6,7 @@
 
 BP.Input = {
   lastAlt: {},
-  click: function (pid, alt, x, y, z) {
+  click: function (pid, alt, x, y, z, eid) {
     var G = BP.G;
     if (alt) {
       if (BP.now - (this.lastAlt[pid] || -1e9) < 150) return; // onPlayerClick + onPlayerAltAction dedupe
@@ -16,7 +16,7 @@ BP.Input = {
     var slot = BP.Game.slotOfPid(pid);
     if (!slot) return;
     if (BP.Menu.isOpen(slot)) { if (alt) BP.Menu.confirm(slot); else BP.Menu.move(slot, 1); return; }
-    if (G.phase === "minigame") { BP.MG.input(slot, alt); return; }
+    if (G.phase === "minigame") { BP.MG.input(slot, alt, x, y, z, eid); return; }
     var a = BP.Dice.a;
     if (G.phase === "play" && a && a.slot === slot && a.rolling && !a.busy && !a.wait) {
       if (alt && slot.items.length && !a.itemUsed) BP.Items.openMenu(slot);
@@ -145,8 +145,8 @@ onPlayerLeave = function (playerId, serverIsShuttingDown) {
   });
 };
 
-onPlayerClick = function (playerId, wasAltClick, x, y, z, blockName) {
-  BP.safeRun("onPlayerClick", function () { BP.Input.click(playerId, !!wasAltClick, x, y, z); });
+onPlayerClick = function (playerId, wasAltClick, x, y, z, blockName, targetEId) {
+  BP.safeRun("onPlayerClick", function () { BP.Input.click(playerId, !!wasAltClick, x, y, z, targetEId); });
 };
 
 onPlayerAltAction = function (playerId, x, y, z, block, targetEId) {
@@ -183,16 +183,33 @@ onWorldAttemptChangeBlock = function (x, y, z, fromBlock, toBlock, initiatorDbId
   return undefined;
 };
 
+// blocks only change inside a minigame stage when that game allows it
 onPlayerChangeBlock = function (playerId, x, y, z, fromBlock, toBlock) {
+  if (BP.safeRun("onPlayerChangeBlock", function () { return BP.MG.changeBlock(playerId, x, y, z, fromBlock, toBlock); })) return undefined;
   return "preventChange";
 };
 
+onPlayerUsedThrowable = function (playerId, throwableName, thrownEntityId) {
+  BP.safeRun("onPlayerUsedThrowable", function () { BP.MG.thrown(playerId, thrownEntityId); });
+};
+
+// minigames apply their own knockback
+onPlayerReceivingKnockback = function (attackingId, knockedPlayer, withItem) {
+  if (BP.MG.cur) return 0;
+  return undefined;
+};
+
 onPlayerDamagingOtherPlayer = function (attackingPlayer, damagedPlayer, damageDealt, withItem) {
+  BP.safeRun("onPlayerDamagingOtherPlayer", function () { BP.MG.playerHit(attackingPlayer, damagedPlayer); });
   return "preventDamage";
 };
 
+onPlayerDamagingMeshEntity = function (playerId, damagedId, damageDealt, withItem) {
+  BP.safeRun("onPlayerDamagingMeshEntity", function () { BP.MG.entityHit(playerId, damagedId); });
+};
+
 onPlayerDamagingMob = function (playerId, mobId, damageDealt, withItem) {
-  if (BP.safeRun("onPlayerDamagingMob", function () { return BP.Mesh.isOurs(mobId); })) return "preventDamage";
+  if (BP.safeRun("onPlayerDamagingMob", function () { BP.MG.entityHit(playerId, mobId); return BP.Mesh.isOurs(mobId); })) return "preventDamage";
   return undefined;
 };
 

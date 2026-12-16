@@ -3,7 +3,8 @@
 Bloxd Party is a 4-player party board game (dice, stars, items, minigames). It runs as one
 Bloxd.io **World Code** script. Step 1 = base system. Step 2 = every tile kind, 6 voted boards with
 their own gimmicks, 16 items, bonus stars. Step 3 = B key menu (shop UI), tilted party camera,
-3D command menu (mesh panels), detailed scenery on all 6 boards. Later steps add the 20 minigames.
+3D command menu (mesh panels), detailed scenery on all 6 boards. Step 4 = minigame engine + the 20 free-for-all
+action minigames (`src/minigames/`); the 2vs2 (10) and 1vs3 (10) games come next.
 
 ## Build / test
 
@@ -11,7 +12,7 @@ their own gimmicks, 16 items, bonus stars. Step 3 = B key menu (shop UI), tilted
 node build.js            # src/*.js -> dist_world_code.js (light minify) + syntax check + emoji check
 node build.js --pretty   # same, keeps formatting (debugging)
 node build.js --terser   # strong minify (run `npm install` once first)
-node test/sim.js [turns] # real block names, layout + camera rules, a full game on every board (all PASS)
+node test/sim.js [turns] # every FFA minigame forced once, real block names, layout + camera rules, a full game on every board (all PASS)
 npm test                 # build + sim
 ```
 
@@ -34,6 +35,8 @@ Paste the whole `dist_world_code.js` into the World Code editor. Never edit the 
 | `src/11_view_ui.js` | `BP.Cam` (tilted `gameCamera` fixed mode, map overview, glass box fallback), `BP.MeshUI` (3D menu panels), `BP.BMenu` (B key -> shop UI lobby menu) |
 | `src/12_deco_kit.js` | `BP.Deco` prototype: seeded rng, shapes (disc, ring, dome, cone, arch...), occupancy (`free`, `claim`, `maxH`), prefabs (trees, fountain, gazebo, ship, train, roulette, slot tower, rocket, frame, scatter) |
 | `src/13_stage_art.js` | `BP.Art` helpers and the `decor` + shop `icon` of each of the 6 boards |
+| `src/minigames/00_mg_core.js` | `BP.Arena` (minigame stage: builder, runtime `set` / `fill` / `group`, full delete), `BP.MG` (format decision, 7-pick roulette, warp, countdown, actors + CPU physics, input, results, teardown), `BP.addText` |
+| `src/minigames/01_ffa_20.js` | the 20 free-for-all minigames and their text |
 
 Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + build board) -> Flow.start
 -> round (roundStart hook) -> turnOf (Dice) -> Move (branch / door / pass events) -> Events.land -> endTurn
@@ -110,6 +113,26 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
   `starPrice`, `demonMult`, `linkOpen(link)`, `kindOverride(tile)`, `extraBoo(tile)`, `hopArc(tile)`, `hud(lang)`, `cleanup`.
   Per-game state goes in `BP.GS()`. Call `Board.computeDist()` after opening or closing links.
 
+## Minigames (`src/minigames/`)
+
+- After the 4 turns of a round, each slot's landing space gives a colour (`MG.colorOf`: blue-ish / red-ish, others random):
+  all the same = FFA, 2+2 = 2vs2, 1+3 = 1vs3. A format with no games yet falls back to FFA. VS spaces always use FFA.
+- `MG.pickList`: up to 7 games of the format not played yet in this match (`MG.played`, reset by `Flow.start` / `toLobby`;
+  a format's list resets only when it is used up). The roulette (about 2.5 s, `uiClick` ticks, `levelup`) lands on the pick,
+  rules show 2 s, then everybody warps. Stage = `Arena.origin()` (east of the board area, never on the board).
+- The stage is built while the roulette spins (`World.buildLayer("mg")`); players are pinned to their spawn until it stands.
+  Teardown (after the results): inventories cleared, client options reset, `Cam.place` back to the board camera,
+  `Mesh.removeByTag("mg")` (CPU bodies, mobs), `mg:` block meshes cleared, then `Arena.clear()` sets every cell the stage ever
+  touched to Air and re-checks with `getBlock` until nothing is left. The simulator checks the stage area is empty after every game.
+- Game definition: see the header of `00_mg_core.js`. Local coordinates (players stand on y = 0). Change blocks during a game
+  only with `Arena.set` / `fill` / `group`. CPUs: `cpu(st, a, dt)` sets `a.mx` / `a.mz` / `a.jump` (core physics) or moves the
+  actor itself with `a.free = true`. Humans are read from `getPosition`; clicks use the engine block coords, else a ray from
+  `getPlayerFacingInfo`. Knockback uses `applyImpulse` (fallbacks `setVelocity`, `setPosition`).
+- Payout FFA: 10 / 6 / 3 / 0 by rank (ties share). Teams: winners 10, draw 3.
+- Extra callbacks: `onPlayerDamagingOtherPlayer` / `onPlayerDamagingMeshEntity` (melee), `onPlayerUsedThrowable` (snowballs
+  followed every tick), `onPlayerChangeBlock` (allowed only when the running game says so, tracked for deletion),
+  `onPlayerReceivingKnockback` (0 during minigames: games apply their own).
+
 ## Conventions
 
 - **No emoji anywhere** (code, strings, docs). `build.js` fails if it finds one.
@@ -123,6 +146,6 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 
 - Stages: see "Boards" above; add the key to `BP.STAGE_ORDER` (the B menu lists one vote entry per stage).
 - Items: add to `BP.ITEMS` (`src/09_items.js`) + effect in `BP.Items.apply` + AI in `BP.AI.useItem/shop` + `it_<key>` text.
-- Minigames: `BP.MG.register({ key, start(st), tick(st), input(st, slot, alt), lower(st, lang) }, inPool)`,
-  finish with `BP.MG.finish(gainsPerSlot)`. Add `mg_<key>` and `mg_rules_<key>` text. VS tiles reuse the pool.
+- Minigames: `BP.MG.register({ key, mode: "ffa" | "2v2" | "1v3", ... })` in a `src/minigames/` file (add it to `build.js`),
+  text `mg_<key>` + `mg_rules_<key>` in ja / en via `BP.addText`. Team games read `st.team[i]` (1vs3: team 0 = the solo player).
 - Tile kinds: `BP.TILES` + `BP.Events.landKind` (or a pass handler) + `tile_/td_` text + `BP.KIND_QUOTA` if random.
