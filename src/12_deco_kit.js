@@ -6,7 +6,7 @@
 // - occupancy: knows where tiles and paths are, so props never sit on the
 //   route and tall props are only placed where they cannot hide a tile
 //   from the tilted camera (which looks towards +z)
-// - prefabs: trees, palms, flowers, lamps, benches, banners, fountain,
+// - prefabs: trees, palms, flowers, lamps, benches, fountain,
 //   gazebo, stalls, ship, train, roulette, slot tower, rocket, dome...
 // Everything is plain setBlock work (no mesh entities).
 // ==================================================
@@ -33,9 +33,6 @@ BP.Deco.prototype.ring = function (cx, cz, r, y, k, th) {
     var d = Math.sqrt((x - cx) * (x - cx) + (z - cz) * (z - cz));
     if (d <= r + 0.5 && d > r - th + 0.5 - 1) this.cell(x, y, z, k);
   }
-};
-BP.Deco.prototype.cyl = function (cx, cz, r, y1, y2, k, hollow) {
-  for (var y = y1; y <= y2; y++) { if (hollow) this.ring(cx, cz, r, y, k); else this.disc(cx, cz, r, y, k); }
 };
 // hollow half sphere, centre at (cx, y, cz)
 BP.Deco.prototype.dome = function (cx, y, cz, r, k) {
@@ -144,10 +141,6 @@ BP.Deco.prototype.tree = function (x, y, z, kind, h) {
   }
   if (kind === "cherry") for (var p = 0; p < 6; p++) this.cell(x + this.ri(-2, 2), y, z + this.ri(-2, 2), "CHERRY_FALLEN");
 };
-BP.Deco.prototype.bush = function (x, y, z, k) {
-  this.cell(x, y, z, k || "LEAVES");
-  if (this.r() > 0.4) this.cell(x + this.ri(-1, 1), y, z + this.ri(-1, 1), k || "LEAVES");
-};
 BP.Deco.prototype.flowers = function (x1, z1, x2, z2, y, dens) {
   var fl = ["TULIP_R", "TULIP_P", "TULIP_W", "TULIP_O", "DAISY"];
   for (var x = x1; x <= x2; x++) for (var z = z1; z <= z2; z++) if (this.r() < (dens || 0.55)) this.cell(x, y, z, this.pk(fl));
@@ -165,14 +158,6 @@ BP.Deco.prototype.bench = function (x, y, z, axis) {
     this.cell(bx, y, bz, "SLAB");
     this.cell(axis === "x" ? bx : bx + 1, y + 1, axis === "x" ? bz + 1 : bz, "PL_BROWN");
   }
-};
-BP.Deco.prototype.banner = function (x, y, z, h, col) {
-  this.box(x, y, z, x, y + h - 1, z, "IRON");
-  this.cell(x, y + h, z, "GOLD");
-  for (var i = 1; i <= 3; i++) { this.cell(x + 1, y + h - i, z, "W_" + col); this.cell(x + 2, y + h - i, z, i === 3 ? "W_WHITE" : "W_" + col); }
-};
-BP.Deco.prototype.crates = function (x, y, z) {
-  this.cell(x, y, z, "PLANKS"); this.cell(x + 1, y, z, "CHEST"); this.cell(x, y + 1, z, "HAY");
 };
 BP.Deco.prototype.treasure = function (x, y, z) {
   this.cell(x, y, z, "CHEST"); this.cell(x + 1, y, z, "GOLD"); this.cell(x, y, z + 1, "GOLD");
@@ -251,41 +236,6 @@ BP.Deco.prototype.train = function (x, z, y, axis, cars, cols) {
     }
     if (c < cars - 1) this.cell(axis === "x" ? x + c * 6 + 5 : x + 1, y, axis === "x" ? z + 1 : z + c * 6 + 5, "IRON");
   }
-};
-BP.Deco.prototype.cannon = function (x, y, z, axis) {
-  for (var i = 0; i < 3; i++) this.cell(axis === "x" ? x + i : x, y + 1, axis === "x" ? z : z + i, i === 2 ? "BLACK" : "IRON");
-  this.cell(x, y, z, "PL_BROWN");
-  this.cell(axis === "x" ? x + 1 : x + 1, y, axis === "x" ? z + 1 : z, "PL_BROWN");
-};
-// pirate ship along +z: hull, deck, masts, sails, flag
-BP.Deco.prototype.ship = function (x, z, y, len, mastH, sail) {
-  var half = 3, i, w;
-  for (i = 0; i < len; i++) {
-    var taper = i < 3 ? 3 - i : (i > len - 3 ? i - (len - 3) : 0);
-    var hw = Math.max(1, half - taper);
-    for (w = -hw; w <= hw; w++) {
-      this.cell(x + w, y, z + i, "PINE_PLANKS");
-      this.cell(x + w, y + 1, z + i, Math.abs(w) === hw ? "PINE_PLANKS" : "PLANKS");
-      if (Math.abs(w) === hw) { this.cell(x + w, y + 2, z + i, "PINE_PLANKS"); if (i % 3 === 1) this.cell(x + w, y + 2, z + i, "BLACK"); }
-    }
-    this.cell(x - hw, y + 1, z + i, "BROWN");
-    this.cell(x + hw, y + 1, z + i, "BROWN");
-  }
-  this.box(x - 2, y + 2, z + len - 4, x + 2, y + 4, z + len - 1, "PINE_PLANKS");
-  this.box(x - 1, y + 3, z + len - 4, x + 1, y + 3, z + len - 4, "GL_YELLOW");
-  var masts = [Math.floor(len * 0.3), Math.floor(len * 0.62)];
-  for (var m = 0; m < masts.length; m++) {
-    var mz = z + masts[m], top = y + mastH - m * 2;
-    this.box(x, y + 2, mz, x, top, mz, "PINE_LOG");
-    for (var sy = y + 5; sy <= top - 2; sy++) for (w = -3; w <= 3; w++) {
-      var bulge = sy === y + 5 || sy === top - 2 ? Math.abs(w) <= 2 : true;
-      if (bulge && w !== 0) this.cell(x + w, sy, mz + 1, sail || "W_WHITE");
-    }
-    this.box(x - 1, top, mz - 1, x + 1, top, mz + 1, "PINE_PLANKS");
-  }
-  this.cell(x, y + mastH + 1, z + masts[0], "W_BLACK"); this.cell(x + 1, y + mastH + 1, z + masts[0], "W_BLACK");
-  this.cell(x + 1, y + mastH, z + masts[0], "W_WHITE");
-  this.line(x, y + 2, z - 1, x, y + 4, z - 3, "PINE_LOG");
 };
 BP.Deco.prototype.roulette = function (cx, cz, y, r) {
   for (var x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) for (var z = Math.floor(cz - r); z <= Math.ceil(cz + r); z++) {
@@ -373,13 +323,5 @@ BP.Deco.prototype.scatter = function (x1, z1, x2, z2, step, list, chance) {
       it.fn.call(this, jx, jz);
       break;
     }
-  }
-};
-// railings next to a tile (bridges): along both sides of the travel axis
-BP.Deco.prototype.rail = function (gx, gz, h, axis, k) {
-  var x = gx * BP.CFG.TILE_SPACING, z = gz * BP.CFG.TILE_SPACING;
-  for (var i = -1; i <= 3; i++) {
-    if (axis === "x") { this.cell(x + i, h + 1, z - 1, k); this.cell(x + i, h + 1, z + 3, k); this.cell(x + i, h, z - 1, "SBRICKS"); this.cell(x + i, h, z + 3, "SBRICKS"); }
-    else { this.cell(x - 1, h + 1, z + i, k); this.cell(x + 3, h + 1, z + i, k); this.cell(x - 1, h, z + i, "SBRICKS"); this.cell(x + 3, h, z + i, "SBRICKS"); }
   }
 };

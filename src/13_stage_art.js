@@ -55,12 +55,6 @@ BP.Art = {
       });
     }
   },
-  // tiles of the current board that match a test
-  tiles: function (fn) {
-    var out = [];
-    BP.Board.tiles.forEach(function (t, i) { if (fn(t, i)) out.push(t); });
-    return out;
-  },
   podium: function (D, st, k) {
     var p = st.podium;
     D.claim(p[0] - 3, p[1] - 3, p[0] + 3, p[1] + 3);

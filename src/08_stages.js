@@ -68,13 +68,7 @@ BP.Deco.prototype = {
   floor: function (y, k) {
     var a = BP.CFG.AREA_MIN, b = BP.CFG.AREA_MIN + BP.CFG.AREA - 1;
     this.box(a, y, a, b, y, b, k);
-  },
-  border: function (y, k) {
-    var a = BP.CFG.AREA_MIN, b = BP.CFG.AREA_MIN + BP.CFG.AREA - 1;
-    for (var i = a; i <= b; i++) { this.cell(i, y, a, k); this.cell(i, y, b, k); this.cell(a, y, i, k); this.cell(b, y, i, k); }
-  },
-  // grid cell -> local block rect of its 3x3 tile
-  gx: function (g) { return g * BP.CFG.TILE_SPACING; }
+  }
 };
 
 // ---------------- gimmick defaults ----------------
