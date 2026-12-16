@@ -138,6 +138,16 @@ BP.World = {
     this.enqueue(work, onDone);
     return work.length;
   },
+  // Remove a whole layer (the finished board): every cell becomes air through
+  // the build queue, so one tick never does too much work.
+  clearLayer: function (name, onDone) {
+    var old = this.layers[name], work = [], id;
+    if (!old) { if (onDone) onDone(); return 0; }
+    for (id in old) { work.push([old[id][0], old[id][1], old[id][2], "AIR"]); delete this.base[id]; }
+    this.layers[name] = {};
+    this.enqueue(work, onDone);
+    return work.length;
+  },
   // change one static cell of a layer (tile repaint, tide, door)
   setBase: function (name, x, y, z, key) {
     var id = x + "," + y + "," + z, L = this.layers[name] || (this.layers[name] = {});

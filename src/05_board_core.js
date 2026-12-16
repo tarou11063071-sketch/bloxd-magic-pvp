@@ -1011,6 +1011,9 @@ BP.Flow = {
     BP.Lobby.votes = {};
     var ps = BP.online(), p = BP.Lobby.spawnPos();
     for (var i = 0; i < ps.length; i++) BP.call("setPosition", ps[i], p[0], p[1], p[2]);
+    // the finished board is deleted (players are already back in the lobby)
+    BP.Board.ready = false;
+    BP.World.clearLayer("board");
     BP.UI.sayAll("back_lobby", [], "#aaddff");
     BP.Lobby.refreshPreviews();
   },

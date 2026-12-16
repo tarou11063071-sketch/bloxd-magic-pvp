@@ -86,7 +86,7 @@ Game loop: `lobby -> Flow.openVote (12 s) -> tallyVote -> prepare (generate + bu
 - `CFG.MESH_LIMIT` (400) is a hard cap; when it is reached, pieces fall back to block statues.
 - Cleanup: `Flow.toLobby()` -> gimmick `cleanup`, `Board.clearStars`, traps, then `Mesh.removeAll()` (deletes every
   entity with `deleteEntity`, falling back to `deleteMeshEntity` / `despawnMob`, and clears every block mesh).
-  `onPlayerLeave` -> `Mesh.removeByOwner(pid)`. Server shutdown -> `removeAll()`. `!status` shows live counts.
+  After the players are back in the lobby, `World.clearLayer("board")` deletes the finished board (every cell -> air through the build queue; checked by the simulator). `onPlayerLeave` -> `Mesh.removeByOwner(pid)`. Server shutdown -> `removeAll()`. `!status` shows live counts.
 
 ## Boards (`src/08_stages.js` layout + gimmick, `src/13_stage_art.js` scenery)
 

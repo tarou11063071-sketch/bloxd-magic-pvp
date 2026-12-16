@@ -306,6 +306,16 @@ function runGame(label, stageNo, humans, opts) {
     if (t % 7000 === 0) ctx.onPlayerPressedButton(hids[0], "bp_menu");
     if (opts.leaveAt && t === opts.leaveAt) { W.players.delete(hids[1]); ctx.onPlayerLeave(hids[1], false); }
   }
+  // the finished board must be deleted: let the build queue drain, then count what is left in its area
+  for (let i = 0; i < 6000 && BP.World.busy(); i++) { ctx.tick(50); t += 50; }
+  let boardLeft = 0;
+  if (BP.G.phase === "lobby") {
+    const O = BP.Board.O, a0 = BP.CFG.AREA_MIN, a1 = a0 + BP.CFG.AREA - 1;
+    for (const id of W.blocks.keys()) {
+      const p = id.split(",").map(Number);
+      if (p[0] >= O[0] + a0 && p[0] <= O[0] + a1 && p[2] >= O[2] + a0 && p[2] <= O[2] + a1 && p[1] >= O[1] - 14) boardLeft++;
+    }
+  }
   const missing = Object.keys(BP.missingKeys);
   // after the game only lobby entities may remain (host NPC + previews), all tracked by Mesh
   const leftovers = [];
@@ -317,11 +327,11 @@ function runGame(label, stageNo, humans, opts) {
     label, stage: BP.STAGE_ORDER[stageNo], simulatedSeconds: Math.round(t / 1000), buildSeconds: Math.round(buildTicks / 20), errors: BP.errors,
     apiErrors: W.log.apiErrors.slice(0, 5), missingI18n: missing,
     roundMinigames: BP.G.phase === "lobby" ? minigames : -1, entitiesPeak: maxEnts, entitiesAfter: W.ents.size, untracked: leftovers.length,
-    gameEntsAfter: gameEnts, blockMeshesAfter: blockMeshes, badBlockAttempts: W.log.badBlock, badNames: Object.keys(W.log.badNames || {}),
+    boardBlocksAfter: boardLeft, gameEntsAfter: gameEnts, blockMeshesAfter: blockMeshes, badBlockAttempts: W.log.badBlock, badNames: Object.keys(W.log.badNames || {}),
     menuPanels: sawMenuPanels, finalPhase: BP.G.phase
   };
   const ok = sawResults && BP.G.phase === "lobby" && BP.errors === 0 && missing.length === 0 && W.log.apiErrors.length === 0 &&
-    W.log.badBlock === 0 && minigames >= TURNS && leftovers.length === 0 && gameEnts.length === 0 && blockMeshes.length === 0 &&
+    W.log.badBlock === 0 && minigames >= TURNS && leftovers.length === 0 && boardLeft === 0 && gameEnts.length === 0 && blockMeshes.length === 0 &&
     maxEnts <= 400 && (opts.noMeshEnts || sawMenuPanels);
   return { ok, result };
 }
